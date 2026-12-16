@@ -61,9 +61,15 @@ a:focus-visible {
   background: #dfe5ea;
 }
 
-/* 底图隐藏：画布铺深色，彩色线路不受底图干扰 */
+/* 底图隐藏：不再是死黑，换成贴近主题的深蓝灰 + 极淡网格，像一张线路图 */
 #map.basemap-off {
-  background: #0d121b;
+  background-color: #131a25;
+  background-image:
+    radial-gradient(120% 90% at 50% 35%, rgba(52, 70, 98, 0.5), rgba(0, 0, 0, 0) 68%),
+    linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+  background-size: 100% 100%, 56px 56px, 56px 56px;
+  background-position: 0 0, 0 0, 0 0;
 }
 
 #map .maplibregl-canvas:focus {
@@ -347,14 +353,6 @@ a:focus-visible {
   animation: spin 0.9s linear infinite;
 }
 
-.field {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .field-label {
   font-size: 10.5px;
   font-weight: 600;
@@ -362,61 +360,118 @@ a:focus-visible {
   color: var(--faint);
 }
 
-#sel-preset {
-  height: 34px;
-  width: 100%;
+/* ---- 范围半径：滑块 + 精确数字输入 ---- */
+.radius-ctl {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.radius-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.radius-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.radius-value input {
+  width: 66px;
+  height: 26px;
   padding: 0 8px;
-  border-radius: 10px;
+  border-radius: 8px;
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.055);
   color: var(--text);
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 650;
+  text-align: right;
   color-scheme: dark;
-  cursor: pointer;
+  -moz-appearance: textfield;
 }
 
-#sel-preset:hover {
-  border-color: var(--line-strong);
+.radius-value input::-webkit-outer-spin-button,
+.radius-value input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
-#sel-preset option {
-  background: #141922;
-  color: var(--text);
+.radius-value input:focus {
+  border-color: rgba(255, 138, 86, 0.7);
+  outline: none;
 }
 
-.seg {
-  display: flex;
-  flex: none;
-  height: 34px;
-  padding: 2px;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--line);
-}
-
-.seg button {
-  border: 0;
-  background: transparent;
+.radius-value .unit {
+  font-size: 11.5px;
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-  padding: 0 10px;
-  border-radius: 8px;
+}
+
+.radius-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 22px;
+  margin: 0;
+  background: transparent;
   cursor: pointer;
+}
+
+.radius-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 106, 43, 0.75) 0%,
+    rgba(255, 106, 43, 0.45) var(--fill, 50%),
+    rgba(255, 255, 255, 0.1) var(--fill, 50%)
+  );
+}
+
+.radius-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.radius-range::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 106, 43, 0.7);
+}
+
+.radius-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background: #ff7f42;
+  border: 2px solid #10141b;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.radius-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ff7f42;
+  border: 2px solid #10141b;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.radius-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--faint);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.seg button:hover {
-  color: var(--text);
-}
-
-.seg button.on {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .coord {
@@ -1299,27 +1354,28 @@ a:focus-visible {
     gap: 8px;
   }
 
-  .field {
-    gap: 5px;
-  }
-
-  /* 16px 以下 iOS Safari 聚焦时会自动放大页面，选择框用 16px 避免跳动 */
-  #sel-preset {
-    height: 42px;
+  /* 16px 以下 iOS Safari 聚焦时会自动放大页面，数字输入用 16px 避免跳动 */
+  .radius-value input {
+    height: 32px;
+    width: 74px;
     font-size: 16px;
     padding: 0 10px;
-    border-radius: 12px;
+    border-radius: 10px;
   }
 
-  .seg {
-    height: 42px;
-    border-radius: 12px;
+  .radius-range {
+    height: 30px;
   }
 
-  .seg button {
-    padding: 0 12px;
-    font-size: 13px;
-    border-radius: 9px;
+  .radius-range::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+    margin-top: -8px;
+  }
+
+  .radius-range::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
   }
 
   .coord {
@@ -1429,10 +1485,6 @@ a:focus-visible {
     text-overflow: ellipsis;
   }
 
-  .seg button {
-    padding: 0 9px;
-    font-size: 12.5px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

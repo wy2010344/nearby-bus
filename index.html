@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>附近公交线网 · 半径内的站点与经过线路</title>
-  <meta name="description" content="定位或在地图上选点，一次看清 500 米内所有公交站、经过的线路与走向，每条线路用不重复的颜色叠在真实地图上。可安装到手机桌面，离线也能看已下载的城市。" />
+  <meta name="description" content="进入即定位到当前位置，用可精确调节的半径看清附近所有公交站、经过的线路与走向，每条线路用不重复的颜色并排绘制，还能一键隐藏底图只看线网。可安装到手机桌面，离线也能看已下载的城市。" />
   <meta name="color-scheme" content="dark" />
   <meta name="theme-color" content="#0c0f14" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -65,16 +65,16 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/></svg>
         </button>
       </div>
-      <div class="row">
-        <label class="field">
-          <span class="field-label">快捷地点</span>
-          <select id="sel-preset"></select>
-        </label>
-        <div class="seg" id="seg-radius" role="group" aria-label="查询半径">
-          <button type="button" data-radius="300">300 m</button>
-          <button type="button" data-radius="500">500 m</button>
-          <button type="button" data-radius="1000">1 km</button>
+      <div class="radius-ctl">
+        <div class="radius-head">
+          <span class="field-label">范围半径</span>
+          <span class="radius-value">
+            <input id="inp-radius" type="number" min="100" max="2000" step="25" inputmode="numeric" aria-label="范围半径（米）" />
+            <span class="unit">m</span>
+          </span>
         </div>
+        <input id="rng-radius" class="radius-range" type="range" min="0" max="1000" step="1" aria-label="范围半径" />
+        <div class="radius-scale"><span>100 m</span><span>2 km</span></div>
       </div>
       <div class="coord" id="coord-line"></div>
     </section>

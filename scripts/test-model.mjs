@@ -10,6 +10,7 @@ import { buildCityQuery } from '../src/overpass.js';
 import { CITIES, findCity } from '../src/cities.js';
 import { assignColors, makeCandidates } from '../src/colors.js';
 import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
+import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.js';
 import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -454,6 +455,27 @@ check(
   cityQuery.includes(CITIES[0].bbox.join(',')) && cityQuery.includes('[timeout:240]'),
   '全市查询用城区 bbox 且放宽超时',
 );
+
+// 范围半径换算（滑块 ↔ 米数）
+check(clampRadius(50) === 100 && clampRadius(99999) === 2000, '半径被夹到 100–2000 m');
+check(clampRadius(640.4) === 640, '半径取整');
+check(
+  sliderToRadius(0) === 100 && sliderToRadius(SLIDER_STEPS) === 2000,
+  '滑块两端对应 100 m / 2000 m',
+);
+check(
+  sliderToRadius(radiusToSlider(500)) === 500,
+  '滑块位置与米数可往返（500 m）',
+);
+check(
+  sliderToRadius(radiusToSlider(1500)) === 1500,
+  '滑块位置与米数可往返（1500 m）',
+);
+// 指数刻度：小半径一段更精细
+const fine = Math.abs(sliderToRadius(radiusToSlider(600)) - 600);
+const coarse = Math.abs(sliderToRadius(radiusToSlider(1800)) - 1800);
+check(fine <= coarse, '小半径刻度更精细（600 m 比 1800 m 更准）');
+check(formatRadius(500) === '500 m' && formatRadius(1000) === '1 km' && formatRadius(1500) === '1.5 km', '半径文本格式化正确');
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

@@ -77,9 +77,6 @@ const OWN_LAYER_IDS = new Set([
 ]);
 const isOwnLayer = (id) => OWN_LAYER_IDS.has(id) || id.startsWith('nb-ln');
 
-// 底图隐藏后铺的纯色（深色，公交彩色线在深底上最清晰）
-const BG_DARK = '#0d121b';
-
 const ICON_MAP = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/></svg>`;
 const ICON_MAP_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/><path d="M3.6 20.4 20.4 3.6"/></svg>`;
 
@@ -188,8 +185,9 @@ export function createMapView(container, handlers = {}) {
   /* ---------------- 底图开关 ---------------- */
 
   /**
-   * 隐藏底图：把样式里所有「非我们绘制」的图层设为不可见，背景层换成纯深色。
-   * 效果是地图上只剩公交线网、半径圆和站点，不被底图配色/路网干扰；
+   * 隐藏底图：把样式里所有「非我们绘制」的图层（含背景层）设为不可见。
+   * 画布本身是透明的，于是容器上那张「深蓝灰 + 极淡网格」的背景透上来，
+   * 屏幕上只剩公交线网、半径圆和站点，像一张地铁线路图；
    * 隐藏期间底图瓦片也不再请求，恢复显示时会重新拉取。
    */
   function applyBasemapVisibility() {
@@ -199,20 +197,6 @@ export function createMapView(container, handlers = {}) {
     for (const layer of layers) {
       const id = layer.id;
       if (isOwnLayer(id)) continue;
-      if (layer.type === 'background') {
-        // 背景层负责铺底色：保留图层，只把颜色换成纯色
-        if (!visible) {
-          if (!state.baseVis.has(id)) {
-            state.baseVis.set(id, map.getPaintProperty(id, 'background-color') || '#ffffff');
-          }
-          map.setPaintProperty(id, 'background-color', BG_DARK);
-        } else {
-          const orig = state.baseVis.get(id);
-          if (orig) map.setPaintProperty(id, 'background-color', orig);
-          state.baseVis.delete(id);
-        }
-        continue;
-      }
       if (!visible) {
         if (!state.baseVis.has(id)) {
           state.baseVis.set(id, layer.layout?.visibility || 'visible');
@@ -895,6 +879,13 @@ export function createMapView(container, handlers = {}) {
     setSelection(sel) {
       state.selection = { lineKey: sel?.lineKey ?? null, stopKey: sel?.stopKey ?? null };
       if (styleReady) applySelection();
+    },
+
+    /** 只改半径圆的大小（拖动滑块时实时预览，不清空已加载的线路） */
+    setRadius(radius) {
+      if (!state.scene) return;
+      state.scene = { ...state.scene, radius };
+      if (styleReady) pushScene();
     },
 
     setPickMode(on) {

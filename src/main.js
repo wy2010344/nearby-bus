@@ -9,21 +9,22 @@ import { findCity } from './cities.js';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.js';
 import { assignColors } from './colors.js';
 import { assignOffsets } from './offsets.js';
+import {
+  clampRadius,
+  sliderToRadius,
+  radiusToSlider,
+  formatRadius,
+  R_MIN,
+  R_MAX,
+  R_DEFAULT,
+  SLIDER_STEPS,
+} from './radius.js';
 import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
 import { createMapView, BASEMAP_ICONS } from './mapview.js';
 import { initPWA } from './pwa.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const DEFAULT_RADIUS = 500;
-
-const PRESETS = [
-  { id: 'kunming-nanping', label: '昆明 · 南屏街', lat: 25.0365, lon: 102.713, cityId: 'kunming' },
-  { id: 'beijing-qianmen', label: '北京 · 前门', lat: 39.8994, lon: 116.3956, cityId: 'beijing' },
-  { id: 'shanghai-renmin', label: '上海 · 人民广场', lat: 31.2304, lon: 121.4737, cityId: 'shanghai' },
-  { id: 'guangzhou-beijinglu', label: '广州 · 北京路', lat: 23.1252, lon: 113.2694, cityId: 'guangzhou' },
-  { id: 'chengdu-tianfu', label: '成都 · 天府广场', lat: 30.657, lon: 104.0658, cityId: 'chengdu' },
-  { id: 'chongqing-jiefangbei', label: '重庆 · 解放碑', lat: 29.5571, lon: 106.577, cityId: 'chongqing' },
-];
+const DEFAULT_RADIUS = R_DEFAULT;
 
 const ICONS = {
   route:
@@ -105,8 +106,8 @@ const els = {
   stats: $('stats'),
   tabs: $('tabs'),
   list: $('list'),
-  selPreset: $('sel-preset'),
-  segRadius: $('seg-radius'),
+  inpRadius: $('inp-radius'),
+  rngRadius: $('rng-radius'),
   coord: $('coord-line'),
   footSource: $('foot-source'),
   btnLocate: $('btn-locate'),
@@ -146,7 +147,7 @@ function saveSheetPref(v) {
 
 function renderSheet() {
   if (!els.btnSheet) return;
-  const radiusText = state.radius >= 1000 ? `${state.radius / 1000} km` : `${state.radius} m`;
+  const radiusText = formatRadius(state.radius);
   let sum = '';
   if (state.loading) {
     sum = state.loading.kind === 'city' ? '正在下载全市公交…' : '正在查询…';
@@ -182,6 +183,96 @@ function setSheetCollapsed(collapsed, { persist = true } = {}) {
 function refitForSheet() {
   if (!isMobileSheet() || !state.model || state.loading) return;
   mapView.fit({ lat: state.center.lat, lon: state.center.lon, radius: state.radius }, true);
+}
+
+/* ---------------- 范围半径 ---------------- */
+
+const RADIUS_PREF_KEY = 'nearby-bus:radius';
+
+function loadRadiusPref() {
+  try {
+    const v = Number(localStorage.getItem(RADIUS_PREF_KEY));
+    return Number.isFinite(v) && v > 0 ? clampRadius(v) : DEFAULT_RADIUS;
+  } catch {
+    return DEFAULT_RADIUS;
+  }
+}
+
+function saveRadiusPref(v) {
+  try {
+    localStorage.setItem(RADIUS_PREF_KEY, String(clampRadius(v)));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 滑块与数字框同步显示当前半径 */
+function updateRadiusUI() {
+  // 正在输入框里打字时不要回写，否则会打断输入（"15" 会被夹成 "100"）
+  if (els.inpRadius && document.activeElement !== els.inpRadius) {
+    els.inpRadius.value = String(state.radius);
+  }
+  if (els.rngRadius) {
+    els.rngRadius.value = String(radiusToSlider(state.radius));
+    els.rngRadius.setAttribute('aria-valuetext', formatRadius(state.radius));
+    const pos = Number(els.rngRadius.value) || 0;
+    els.rngRadius.style.setProperty('--fill', `${(pos / SLIDER_STEPS) * 100}%`);
+  }
+}
+
+/** 拖动滑块时的即时预览：只改半径圆与读数，数据刷新交给防抖后的 refreshRadius */
+function previewRadius(r) {
+  const next = clampRadius(r);
+  state.radius = next;
+  updateRadiusUI();
+  mapView.setRadius(next);
+}
+
+let radiusTimer = 0;
+function scheduleRadiusRefresh() {
+  clearTimeout(radiusTimer);
+  radiusTimer = window.setTimeout(() => {
+    radiusTimer = 0;
+    commitRadius(state.radius);
+  }, 320);
+}
+
+/** 确定半径：更新状态与偏好，然后重新出结果 */
+function commitRadius(r) {
+  const next = clampRadius(r);
+  previewRadius(next);
+  state.radiusPref = next;
+  saveRadiusPref(next);
+  refreshRadius();
+}
+
+/**
+ * 半径变化后重新出结果：
+ * 城市数据 → 本机筛选（零请求）；示例快照 → 本地重新筛选；其余 → 实时查询。
+ */
+async function refreshRadius() {
+  const city = findCity(state.center.lat, state.center.lon);
+  if (city) {
+    const rec = await cityGet(city.id);
+    if (rec) {
+      applyCityRecord(city, rec);
+      return;
+    }
+  }
+  if (demoCovers(state.center.lat, state.center.lon, state.radius)) {
+    const d = getDemo();
+    if (d) {
+      applyRaw(d.raw, {
+        kind: 'demo',
+        label: d.meta.label,
+        mirror: d.meta.mirror,
+        osmTimestamp: d.meta.osmTimestamp,
+        capturedAt: d.meta.capturedAt,
+      });
+      return;
+    }
+  }
+  runQuery();
 }
 
 /* ---------------- 底图开关 ---------------- */
@@ -227,6 +318,7 @@ function renderBasemapButton() {
 const state = {
   center: { lat: 25.0365, lon: 102.713 },
   radius: DEFAULT_RADIUS,
+  radiusPref: DEFAULT_RADIUS, // 记住的半径（下次进入沿用）
   model: null,
   lineByKey: new Map(),
   stopByKey: new Map(),
@@ -352,13 +444,13 @@ function getDemo() {
   return d && d.raw && d.meta ? d : null;
 }
 
-function isDemoScene(lat, lon, radius) {
+function demoCovers(lat, lon, radius) {
   const d = getDemo();
   return (
     !!d &&
     Math.abs(d.meta.lat - lat) < 1e-4 &&
     Math.abs(d.meta.lon - lon) < 1e-4 &&
-    d.meta.radius === radius
+    radius <= d.meta.radius
   );
 }
 
@@ -416,9 +508,8 @@ function loadDemo({ initial = false } = {}) {
   state.error = null;
   state.hint = '';
   state.center = { lat: d.meta.lat, lon: d.meta.lon };
-  state.radius = d.meta.radius;
   state.tab = 'lines';
-  mapView.setScene({ lat: d.meta.lat, lon: d.meta.lon, radius: d.meta.radius }, { animate: !initial });
+  mapView.setScene({ lat: d.meta.lat, lon: d.meta.lon, radius: state.radius }, { animate: !initial });
   applyRaw(d.raw, {
     kind: 'demo',
     label: d.meta.label,
@@ -687,43 +778,64 @@ function toast(msg, kind = 'info', ms = 3600) {
   }, ms);
 }
 
-function locateMe() {
-  if (!navigator.geolocation) {
-    toast('当前浏览器不支持定位，请用「地图选点」。', 'error');
-    return;
-  }
-  if (state.locating) return;
-  state.locating = true;
-  els.btnLocate.disabled = true;
-  els.btnLocate.classList.add('is-busy');
-  toast('正在获取定位…');
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      state.locating = false;
-      els.btnLocate.disabled = false;
-      els.btnLocate.classList.remove('is-busy');
-      const { latitude, longitude, accuracy } = pos.coords;
-      state.center = { lat: latitude, lon: longitude };
-      if (accuracy > 1500) {
-        toast(`定位精度较低（约 ±${Math.round(accuracy / 1000)} km，可能来自网络），结果未必真在你附近`, 'error', 5200);
-      } else {
-        toast(`已定位（约 ±${Math.round(accuracy)} m），正在查询…`);
-      }
-      runQuery();
-    },
-    (err) => {
-      state.locating = false;
-      els.btnLocate.disabled = false;
-      els.btnLocate.classList.remove('is-busy');
-      const hint = {
-        1: '定位权限被拒绝：请在地址栏允许位置权限',
-        2: '暂时拿不到位置信息',
-        3: '定位超时',
-      };
-      toast(`${hint[err?.code] || err?.message || '定位失败'}，可以改用「地图选点」。`, 'error', 4600);
-    },
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
-  );
+/**
+ * 定位：返回 Promise<boolean>（是否拿到位置）
+ * silent=true 用于启动时自动定位——不弹提示框式 toast，失败时才给一句说明。
+ */
+function locateMe({ silent = false } = {}) {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) {
+      if (!silent) toast('当前浏览器不支持定位，请用「地图选点」。', 'error');
+      resolve(false);
+      return;
+    }
+    if (state.locating) {
+      resolve(false);
+      return;
+    }
+    state.locating = true;
+    els.btnLocate.disabled = true;
+    els.btnLocate.classList.add('is-busy');
+    if (!silent) toast('正在获取定位…');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        state.locating = false;
+        els.btnLocate.disabled = false;
+        els.btnLocate.classList.remove('is-busy');
+        const { latitude, longitude, accuracy } = pos.coords;
+        state.center = { lat: latitude, lon: longitude };
+        // 用上次选择的半径（启动时恢复的偏好）
+        state.radius = state.radiusPref;
+        updateRadiusUI();
+        if (accuracy > 1500) {
+          toast(
+            `定位精度较低（约 ±${Math.round(accuracy / 1000)} km，可能来自网络），结果未必真在你附近`,
+            'error',
+            5200,
+          );
+        } else {
+          toast(`已定位（约 ±${Math.round(accuracy)} m），正在查询…`);
+        }
+        runQuery();
+        resolve(true);
+      },
+      (err) => {
+        state.locating = false;
+        els.btnLocate.disabled = false;
+        els.btnLocate.classList.remove('is-busy');
+        const hint = {
+          1: '定位权限被拒绝：请在地址栏允许位置权限',
+          2: '暂时拿不到位置信息',
+          3: '定位超时',
+        };
+        const msg = `${hint[err?.code] || err?.message || '定位失败'}，可以改用「地图选点」。`;
+        if (!silent) toast(msg, 'error', 4600);
+        else toast(`${msg}（当前显示的是内置示例数据）`, 'info', 5200);
+        resolve(false);
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
+    );
+  });
 }
 
 /* ---------------- 渲染：统计 / 标签 ---------------- */
@@ -1145,16 +1257,10 @@ function sourceText() {
 }
 
 function syncControls() {
-  const match = PRESETS.find(
-    (p) => Math.abs(p.lat - state.center.lat) < 2e-4 && Math.abs(p.lon - state.center.lon) < 2e-4,
-  );
-  els.selPreset.value = match ? match.id : '__custom';
-  for (const b of els.segRadius.querySelectorAll('button')) {
-    b.classList.toggle('on', Number(b.dataset.radius) === state.radius);
-  }
+  updateRadiusUI();
   els.coord.replaceChildren(
     h('span', {}, `中心 ${state.center.lat.toFixed(5)}, ${state.center.lon.toFixed(5)}`),
-    h('span', {}, `半径 ${state.radius >= 1000 ? `${state.radius / 1000} km` : `${state.radius} m`}`),
+    h('span', {}, `半径 ${formatRadius(state.radius)}`),
   );
   const city = findCity(state.center.lat, state.center.lon);
   const refreshLabel = city
@@ -1180,16 +1286,8 @@ function renderAll() {
 
 /* ---------------- 事件绑定 ---------------- */
 
-function fillPresets() {
-  els.selPreset.replaceChildren();
-  for (const p of PRESETS) {
-    els.selPreset.append(h('option', { value: p.id }, p.label));
-  }
-  els.selPreset.append(h('option', { value: '__custom', hidden: true }, '自定义位置'));
-}
-
 function bindEvents() {
-  els.btnLocate.addEventListener('click', locateMe);
+  els.btnLocate.addEventListener('click', () => locateMe());
 
   els.btnSheet.addEventListener('click', () => {
     const next = !sheetCollapsed;
@@ -1208,47 +1306,30 @@ function bindEvents() {
     setBasemapVisible(!state.basemapVisible);
   });
 
-  els.selPreset.addEventListener('change', async () => {
-    const p = PRESETS.find((x) => x.id === els.selPreset.value);
-    if (!p) return;
-    abortLive();
-    const seq = ++querySeq;
-    state.center = { lat: p.lat, lon: p.lon };
-    state.radius = DEFAULT_RADIUS;
-    // 已下过这座城市就直接用本机数据，不再请求网络
-    const city = findCity(p.lat, p.lon);
-    if (city) {
-      const rec = await cityGet(city.id);
-      if (seq !== querySeq) return;
-      if (rec) {
-        applyCityRecord(city, rec);
-        return;
-      }
-    }
-    if (isDemoScene(p.lat, p.lon, DEFAULT_RADIUS)) loadDemo();
-    else runQuery();
+  // 滑块：拖动时实时改半径圆与读数，停下后再刷新数据
+  els.rngRadius.addEventListener('input', () => {
+    const r = sliderToRadius(els.rngRadius.value);
+    previewRadius(r);
+    scheduleRadiusRefresh();
+  });
+  els.rngRadius.addEventListener('change', () => {
+    clearTimeout(radiusTimer);
+    radiusTimer = 0;
+    commitRadius(sliderToRadius(els.rngRadius.value));
   });
 
-  els.segRadius.addEventListener('click', async (e) => {
-    const btn = e.target.closest('button[data-radius]');
-    if (!btn) return;
-    const r = Number(btn.dataset.radius);
-    if (!r || r === state.radius) return;
-    abortLive();
-    const seq = ++querySeq;
-    state.radius = r;
-    // 城市数据一旦下载过，任何半径都从本机数据即时筛选
-    const city = findCity(state.center.lat, state.center.lon);
-    if (city) {
-      const rec = await cityGet(city.id);
-      if (seq !== querySeq) return;
-      if (rec) {
-        applyCityRecord(city, rec);
-        return;
-      }
-    }
-    if (isDemoScene(state.center.lat, state.center.lon, r)) loadDemo();
-    else runQuery();
+  // 数字输入：可精确到任意米数
+  els.inpRadius.addEventListener('input', () => {
+    const v = Number(els.inpRadius.value);
+    if (!Number.isFinite(v) || v <= 0) return;
+    const r = clampRadius(v);
+    previewRadius(r);
+    scheduleRadiusRefresh();
+  });
+  els.inpRadius.addEventListener('change', () => {
+    clearTimeout(radiusTimer);
+    radiusTimer = 0;
+    commitRadius(Number(els.inpRadius.value));
   });
 
   document.addEventListener('keydown', (e) => {
@@ -1264,26 +1345,42 @@ function bindEvents() {
 /* ---------------- 启动 ---------------- */
 
 async function boot() {
-  fillPresets();
   bindEvents();
   // 底图开关：恢复上次的选择（默认显示底图）
   setBasemapVisible(loadBasemapPref());
+  // 半径：恢复上次选择的范围
+  state.radiusPref = loadRadiusPref();
+  state.radius = state.radiusPref;
+  updateRadiusUI();
   // 窄屏：恢复上次的面板收起状态（默认展开）
   setSheetCollapsed(isMobileSheet() && loadSheetPref(), { persist: false });
   renderSheet();
   initPWA({ installTip: (msg) => toast(msg, 'info', 6200) });
-  if (!loadDemo({ initial: true })) {
+
+  // 先把内置示例画出来（秒开、零请求），随后用当前定位替换
+  const demoLoaded = loadDemo({ initial: true });
+  if (!demoLoaded) {
     renderAll();
-    runQuery();
-    return;
+  } else {
+    // 之前下载过这座城市：先用本机数据替换示例，秒开且不联网
+    const seq = querySeq;
+    const city = findCity(state.center.lat, state.center.lon);
+    if (city) {
+      const rec = await cityGet(city.id);
+      if (seq === querySeq && rec) applyCityRecord(city, rec, { animate: false });
+    }
   }
-  // 之前下载过当前城市：打开页面就自动用本机数据替换内置示例，秒开且不联网
-  const seq = querySeq;
-  const city = findCity(state.center.lat, state.center.lon);
-  if (!city) return;
-  const rec = await cityGet(city.id);
-  if (seq !== querySeq || !rec) return;
-  applyCityRecord(city, rec, { animate: false });
+
+  // 默认采用当前定位点（半径沿用上次选择的）
+  const located = await locateMe({ silent: true });
+  if (located) return;
+
+  // 没拿到定位：留在示例场景，按记住的半径重新出结果
+  if (demoLoaded) {
+    await refreshRadius();
+  } else {
+    runQuery();
+  }
 }
 
 boot();
