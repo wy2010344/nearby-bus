@@ -19,6 +19,61 @@ export function haversine(lat1, lon1, lat2, lon2) {
 const round5 = (v) => Math.round(v * 1e5) / 1e5;
 const BUS_ROUTE = /^(bus|trolleybus|share_taxi|minibus)$/i;
 
+/** 读 way 几何（兼容原始 Overpass 点对象和紧凑格式的扁平微度整数）→ 去重后的 [lon,lat] 列表 */
+function readWayPts(g) {
+  const pts = [];
+  const addPoint = (lonRaw, latRaw) => {
+    if (typeof lonRaw !== 'number' || typeof latRaw !== 'number') return;
+    const lo = round5(lonRaw);
+    const la = round5(latRaw);
+    const prev = pts[pts.length - 1];
+    if (!prev || prev[0] !== lo || prev[1] !== la) pts.push([lo, la]);
+  };
+  if (Array.isArray(g) && g.length > 1) {
+    if (typeof g[0] === 'number') {
+      // 紧凑格式：扁平微度整数 [lon,lat,lon,lat,...]
+      for (let i = 0; i + 1 < g.length; i += 2) addPoint(g[i] / 1e5, g[i + 1] / 1e5);
+    } else {
+      for (const p of g) addPoint(p?.lon, p?.lat);
+    }
+  }
+  return pts;
+}
+
+/**
+ * 把一个站点投影到线路路径上（取最近点），返回它在路径中的位置：
+ *   { wi: way 下标, si: 该 way 内第几段, t: 段内比例, dist: 距路径米数, pt: 投影点 [lon,lat] }
+ * 投影位置按 (wi, si, t) 排序，就是线路的行驶顺序。
+ */
+function projectOnRoute(stop, ways) {
+  const cos = Math.cos((stop.lat * Math.PI) / 180);
+  const mx = cos * 111320;
+  const my = 111320;
+  let best = null;
+  for (let wi = 0; wi < ways.length; wi++) {
+    const pts = ways[wi].pts;
+    for (let si = 0; si < pts.length - 1; si++) {
+      const ax = (pts[si][0] - stop.lon) * mx;
+      const ay = (pts[si][1] - stop.lat) * my;
+      const bx = (pts[si + 1][0] - stop.lon) * mx;
+      const by = (pts[si + 1][1] - stop.lat) * my;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      let t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const dist = Math.hypot(ax + t * dx, ay + t * dy);
+      if (!best || dist < best.dist - 1e-9) best = { wi, si, t, dist };
+    }
+  }
+  if (!best) return null;
+  const a = ways[best.wi].pts[best.si];
+  const b = ways[best.wi].pts[best.si + 1];
+  best.pt = [round5(a[0] + (b[0] - a[0]) * best.t), round5(a[1] + (b[1] - a[1]) * best.t)];
+  return best;
+}
+
 function cleanText(s) {
   return String(s ?? '').replace(/\s+/g, ' ').trim();
 }
@@ -172,42 +227,15 @@ export function buildModel(raw, { lat, lon, radius }) {
     if (fullName && !line.names.includes(fullName)) line.names.push(fullName);
     line.relIds.push(el.id);
 
-    const relSegs = [];
-    const orderedStopKeys = [];
+    // 先找这个方向关系里、落在当前半径内的站点成员
+    const memberKeys = [];
     for (const m of el.members || []) {
       const tuple = Array.isArray(m);
       const mtype = tuple ? m[0] : m.type; // 'w' / 'n' 或 'way' / 'node'
-      const ref = tuple ? m[1] : m.ref;
-      if (mtype === 'way' || mtype === 'w') {
-        line.wayIds.add(ref);
-        const stopKey = 'w' + ref;
-        if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
-          orderedStopKeys.push(stopKey);
-        }
-        const g = tuple ? m[2] : m.geometry;
-        if (Array.isArray(g) && g.length > 1) {
-          const pts = [];
-          const addPoint = (lonRaw, latRaw) => {
-            if (typeof lonRaw !== 'number' || typeof latRaw !== 'number') return;
-            const lo = round5(lonRaw);
-            const la = round5(latRaw);
-            const prev = pts[pts.length - 1];
-            if (!prev || prev[0] !== lo || prev[1] !== la) pts.push([lo, la]);
-          };
-          if (typeof g[0] === 'number') {
-            // 紧凑格式：扁平微度整数 [lon,lat,lon,lat,...]
-            for (let i = 0; i + 1 < g.length; i += 2) addPoint(g[i] / 1e5, g[i + 1] / 1e5);
-          } else {
-            for (const p of g) addPoint(p?.lon, p?.lat);
-          }
-          if (pts.length > 1) relSegs.push(pts);
-        }
-      } else if (mtype === 'node' || mtype === 'n') {
-        const stopKey = 'n' + ref;
-        if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
-          orderedStopKeys.push(stopKey);
-        }
-      }
+      if (mtype !== 'way' && mtype !== 'w' && mtype !== 'node' && mtype !== 'n') continue;
+      const mref = tuple ? m[1] : m.ref;
+      const stopKey = (mtype === 'way' || mtype === 'w' ? 'w' : 'n') + mref;
+      if (stopByKey.get(stopKey)?.inRadius && !memberKeys.includes(stopKey)) memberKeys.push(stopKey);
     }
 
     const from = cleanText(t.from);
@@ -215,6 +243,83 @@ export function buildModel(raw, { lat, lon, radius }) {
     let dir = '';
     if (from && to) dir = `${from} → ${to}`;
     else if (/[：:]/.test(fullName)) dir = cleanText(fullName.replace(/^[^：:]*[：:]\s*/, ''));
+
+    // 半径内没有这个方向的站点：不画该方向任何轨迹
+    if (!memberKeys.length) {
+      line.dirs.push({ relId: el.id, dir, from, to, segCount: 0, stopKeys: [] });
+      continue;
+    }
+
+    // 收集路径几何：成员顺序即行驶顺序，way 的首尾按相邻关系对齐（必要时翻转几何方向）
+    const routeWays = [];
+    for (const m of el.members || []) {
+      const tuple = Array.isArray(m);
+      const mtype = tuple ? m[0] : m.type;
+      if (mtype !== 'way' && mtype !== 'w') continue;
+      const mref = tuple ? m[1] : m.ref;
+      const pts = readWayPts(tuple ? m[2] : m.geometry);
+      if (pts.length > 1) routeWays.push({ ref: mref, pts });
+    }
+    for (let i = 1; i < routeWays.length; i++) {
+      const prevEnd = routeWays[i - 1].pts[routeWays[i - 1].pts.length - 1];
+      const pts = routeWays[i].pts;
+      const dStart = (pts[0][0] - prevEnd[0]) ** 2 + (pts[0][1] - prevEnd[1]) ** 2;
+      const dEnd = (pts[pts.length - 1][0] - prevEnd[0]) ** 2 + (pts[pts.length - 1][1] - prevEnd[1]) ** 2;
+      if (dEnd < dStart) pts.reverse();
+    }
+
+    // 半径内站点投影到路径上，按行驶方向排序
+    const positioned = [];
+    for (const sk of memberKeys) {
+      const st = stopByKey.get(sk);
+      const hit = projectOnRoute(st, routeWays);
+      if (hit) positioned.push({ sk, hit });
+    }
+    positioned.sort((a, b) => a.hit.wi - b.hit.wi || a.hit.si - b.hit.si || a.hit.t - b.hit.t);
+
+    const orderedStopKeys = positioned.length ? positioned.map((p) => p.sk) : [...memberKeys];
+    // 几何缺失（例如只标了站点成员没有 way）时没法截断，但仍保留站点引用
+    if (!routeWays.length) {
+      const segCount = 0;
+      line.dirs.push({ relId: el.id, dir, from, to, segCount, stopKeys: orderedStopKeys });
+      for (const sk of orderedStopKeys) {
+        if (!line.stopKeySet.has(sk)) {
+          line.stopKeySet.add(sk);
+          line.stopKeys.push(sk);
+        }
+      }
+      continue;
+    }
+
+    // 只画“从半径内最先经过的站出发 → 终点”的轨迹：
+    // 截掉驶入该站之前的路径（进站轨迹不展示），保留从投影点起的后半段。
+    const relSegs = [];
+    const keptWayIds = new Set();
+    if (positioned.length) {
+      const first = positioned[0].hit;
+      for (let wi = first.wi; wi < routeWays.length; wi++) {
+        const w = routeWays[wi];
+        keptWayIds.add(w.ref);
+        const pts = [];
+        if (wi === first.wi) {
+          let prev = first.pt;
+          pts.push(prev);
+          for (let j = first.si + 1; j < w.pts.length; j++) {
+            const q = w.pts[j];
+            if (q[0] !== prev[0] || q[1] !== prev[1]) {
+              pts.push(q);
+              prev = q;
+            }
+          }
+        } else {
+          for (const q of w.pts) {
+            const prev = pts[pts.length - 1];
+            if (!prev || prev[0] !== q[0] || prev[1] !== q[1]) pts.push(q);
+          }
+        }
+        if (pts.length > 1) relSegs.push(pts);
+      }
+    }
 
     line.dirs.push({
       relId: el.id,
@@ -225,6 +330,7 @@ export function buildModel(raw, { lat, lon, radius }) {
       stopKeys: orderedStopKeys,
     });
     for (const seg of relSegs) line.segments.push(seg);
+    for (const wref of keptWayIds) line.wayIds.add(wref);
     for (const sk of orderedStopKeys) {
       if (!line.stopKeySet.has(sk)) {
         line.stopKeySet.add(sk);

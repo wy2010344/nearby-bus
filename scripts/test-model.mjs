@@ -153,6 +153,72 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
   check(wide.stops.length === 2, '放大半径后远处站重新出现');
 }
 
+// 只画“离开站点的轨迹”：每个方向关系只保留从半径内最先经过的站 → 终点的后半段几何
+{
+  const lat = center.lat;
+  const lonW = 102.701;
+  const lonC = 102.713;
+  const lonE = 102.725;
+  const geom = [lonW, 102.707, lonC, 102.719, lonE].map((lo) => ({ lat, lon: lo }));
+  const make = (relations) => ({
+    elements: [
+      { type: 'node', id: 9101, lat, lon: lonW, tags: { name: 'A端' } },
+      { type: 'node', id: 9102, lat: lat + 0.00008, lon: lonC, tags: { name: 'C1站' } },
+      { type: 'node', id: 9103, lat, lon: lonE, tags: { name: 'B端' } },
+      { type: 'way', id: 9201, nodes: [1, 2, 3, 4, 5] },
+      ...relations,
+    ],
+  });
+  const relAB = {
+    type: 'relation',
+    id: 9301,
+    tags: { type: 'route', route: 'bus', ref: 'T1', from: 'A端', to: 'B端' },
+    members: [
+      { type: 'node', ref: 9101, role: 'platform' },
+      { type: 'node', ref: 9102, role: 'platform' },
+      { type: 'node', ref: 9103, role: 'platform' },
+      { type: 'way', ref: 9201, role: '', geometry: geom },
+    ],
+  };
+  // 1) 半径内只有中间站 C1：A→B 只保留 C1→B 的后半段，A→C1 进站段被截掉
+  const m1 = buildModel(make([relAB]), center);
+  const pts1 = m1.lines[0].segments.flat();
+  const minLon1 = Math.min(...pts1.map((p) => p[0]));
+  const maxLon1 = Math.max(...pts1.map((p) => p[0]));
+  check(m1.lines.length === 1 && m1.lines[0].stopKeys.join() === 'n9102', '方向关系只保留半径内站点 C1');
+  check(Math.abs(minLon1 - lonC) < 2e-4 && Math.abs(maxLon1 - lonE) < 1e-6, '只保留离开 C1 → B 的后半段（截掉 A → C1 进站段）');
+  check(
+    m1.lines[0].dirs[0].segCount === 1 && m1.lines[0].dirs[0].stopKeys.join() === 'n9102',
+    '方向信息记录截断后的段数与站序',
+  );
+
+  // 2) 半径放大到包含 A / C1 / B：起点应是行驶方向最靠前的站 A，完整保留
+  const mWide = buildModel(make([relAB]), { ...center, radius: 3000 });
+  const ptsW = mWide.lines[0].segments.flat();
+  check(
+    Math.abs(Math.min(...ptsW.map((p) => p[0])) - lonW) < 1e-6 &&
+      mWide.lines[0].stopKeys.join() === 'n9101,n9102,n9103',
+    '半径包含全部站点时从最靠前的站 A 开始，站序按行驶方向排列',
+  );
+
+  // 3) 半径内只有终点（C1 变成终点）：没有离开部分 → 不画该方向轨迹
+  const relToC = {
+    ...relAB,
+    id: 9302,
+    tags: { type: 'route', route: 'bus', ref: 'T2', from: 'A端', to: 'C1站' },
+    members: [
+      { type: 'node', ref: 9101, role: 'platform' },
+      { type: 'node', ref: 9102, role: 'platform' },
+      { type: 'way', ref: 9201, role: '', geometry: geom.slice(0, 3) },
+    ],
+  };
+  const mEnd = buildModel(make([relToC]), center);
+  check(
+    mEnd.lines.length === 1 && mEnd.lines[0].stopKeys.join() === 'n9102' && mEnd.lines[0].segments.length === 0,
+    '终点在半径内：没有出发轨迹，不画线但仍保留站点归属',
+  );
+}
+
 // 紧凑存储：只留绘制/列表需要的字段，几何压成微度整数扁平数组
 {
   const packed = compactRaw(raw);

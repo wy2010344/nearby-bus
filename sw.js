@@ -8,7 +8,7 @@
  *
  * 改动预缓存清单或缓存策略时，把 VERSION 加一，旧缓存会在激活时自动清掉。
  */
-const VERSION = 'v2';
+const VERSION = 'v3';
 const APP_CACHE = `nearby-bus-app-${VERSION}`;
 const RUNTIME_CACHE = `nearby-bus-runtime-${VERSION}`;
 const RUNTIME_MAX = 260; // 运行时缓存条目上限（约 15–30 MB 瓦片）
