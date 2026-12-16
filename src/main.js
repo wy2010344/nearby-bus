@@ -10,7 +10,7 @@ import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './tran
 import { assignColors } from './colors.js';
 import { assignOffsets } from './offsets.js';
 import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
-import { createMapView } from './mapview.js';
+import { createMapView, BASEMAP_ICONS } from './mapview.js';
 import { initPWA } from './pwa.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -112,6 +112,7 @@ const els = {
   btnLocate: $('btn-locate'),
   btnPick: $('btn-pick'),
   btnRefresh: $('btn-refresh'),
+  btnBasemap: $('btn-basemap'),
   btnSheet: $('btn-sheet'),
   sheetSummary: $('sheet-summary'),
   sheetAction: $('sheet-action'),
@@ -183,6 +184,44 @@ function refitForSheet() {
   mapView.fit({ lat: state.center.lat, lon: state.center.lon, radius: state.radius }, true);
 }
 
+/* ---------------- 底图开关 ---------------- */
+
+const BASEMAP_PREF_KEY = 'nearby-bus:basemap-visible';
+
+function loadBasemapPref() {
+  try {
+    const v = localStorage.getItem(BASEMAP_PREF_KEY);
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
+}
+
+function saveBasemapPref(v) {
+  try {
+    localStorage.setItem(BASEMAP_PREF_KEY, v ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+}
+
+function setBasemapVisible(v) {
+  state.basemapVisible = !!v;
+  mapView.setBasemapVisible(state.basemapVisible);
+}
+
+/** 面板按钮与地图右上角按钮保持同一状态 */
+function renderBasemapButton() {
+  const b = els.btnBasemap;
+  if (!b) return;
+  const on = state.basemapVisible;
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.title = on ? '隐藏底图，只看线路' : '显示底图';
+  b.setAttribute('aria-label', b.title);
+  b.classList.toggle('is-off', !on);
+  b.innerHTML = on ? BASEMAP_ICONS.on : BASEMAP_ICONS.off;
+}
+
 /* ---------------- 状态 ---------------- */
 
 const state = {
@@ -200,6 +239,7 @@ const state = {
   tab: 'lines',
   pickMode: false,
   locating: false,
+  basemapVisible: true, // 底图是否显示（只画线网时可关掉，避免底图干扰）
 };
 
 let querySeq = 0;
@@ -218,6 +258,12 @@ const mapView = createMapView(els.map, {
   },
   onBlankClick: () => clearSelection(),
   onHover: (hit) => handleHover(hit),
+  onBasemapChange: (visible) => {
+    // 地图上的按钮被点了：同步面板按钮状态并记住选择
+    state.basemapVisible = visible;
+    saveBasemapPref(visible);
+    renderBasemapButton();
+  },
   onPick: ({ lat, lon }) => {
     setPickMode(false, { keepSheet: true });
     state.center = { lat, lon };
@@ -1158,6 +1204,10 @@ function bindEvents() {
     runQuery({ force: true });
   });
 
+  els.btnBasemap.addEventListener('click', () => {
+    setBasemapVisible(!state.basemapVisible);
+  });
+
   els.selPreset.addEventListener('change', async () => {
     const p = PRESETS.find((x) => x.id === els.selPreset.value);
     if (!p) return;
@@ -1216,6 +1266,8 @@ function bindEvents() {
 async function boot() {
   fillPresets();
   bindEvents();
+  // 底图开关：恢复上次的选择（默认显示底图）
+  setBasemapVisible(loadBasemapPref());
   // 窄屏：恢复上次的面板收起状态（默认展开）
   setSheetCollapsed(isMobileSheet() && loadSheetPref(), { persist: false });
   renderSheet();

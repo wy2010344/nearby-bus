@@ -61,8 +61,63 @@ a:focus-visible {
   background: #dfe5ea;
 }
 
+/* 底图隐藏：画布铺深色，彩色线路不受底图干扰 */
+#map.basemap-off {
+  background: #0d121b;
+}
+
 #map .maplibregl-canvas:focus {
   outline: none;
+}
+
+/* ---- 右上角「隐藏/显示底图」按钮 ---- */
+.nb-basemap-btn {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #1e293b;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(4, 8, 16, 0.28);
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.nb-basemap-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.nb-basemap-btn:hover {
+  background: #ffffff;
+}
+
+.nb-basemap-btn.is-off {
+  background: rgba(16, 20, 27, 0.92);
+  color: #ffb897;
+  border-color: rgba(255, 106, 43, 0.5);
+}
+
+#map.basemap-off .nb-basemap-btn {
+  background: rgba(16, 20, 27, 0.92);
+  color: #eef2f8;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+#map.basemap-off .nb-basemap-btn.is-off {
+  color: #ffb897;
+  border-color: rgba(255, 106, 43, 0.5);
+}
+
+/* 面板里的底图开关：底图已隐藏时改成“虚线 + 灰调”，和开启时的橙色高亮区分开 */
+.btn.is-off {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.18);
+  border-style: dashed;
+  color: var(--muted);
 }
 
 .maplibregl-ctrl-group {
@@ -1317,6 +1372,17 @@ a:focus-visible {
   .maplibregl-ctrl-group button {
     width: 42px !important;
     height: 42px !important;
+  }
+
+  .nb-basemap-btn {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+  }
+
+  .nb-basemap-btn svg {
+    width: 19px;
+    height: 19px;
   }
 
   .maplibregl-ctrl-bottom-right {

@@ -63,6 +63,29 @@ const RASTER_FALLBACKS = [
 
 const LINE_LAYOUT = { 'line-cap': 'round', 'line-join': 'round' };
 
+// 我们自己绘制的图层（线路、站点、半径圆、选中高亮）——隐藏底图时不能被一起关掉
+const OWN_LAYER_IDS = new Set([
+  'area-fill',
+  'area-line',
+  'sel-casing',
+  'sel-line',
+  'stops-circle',
+  'line-stops',
+  'stop-ring',
+  'center-halo',
+  'center-dot',
+]);
+const isOwnLayer = (id) => OWN_LAYER_IDS.has(id) || id.startsWith('nb-ln');
+
+// 底图隐藏后铺的纯色（深色，公交彩色线在深底上最清晰）
+const BG_DARK = '#0d121b';
+
+const ICON_MAP = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/></svg>`;
+const ICON_MAP_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/><path d="M3.6 20.4 20.4 3.6"/></svg>`;
+
+// 面板与地图按钮共用同一套图标
+export const BASEMAP_ICONS = { on: ICON_MAP, off: ICON_MAP_OFF };
+
 // 并排的线路：细一点，留出白色描边
 const W_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 1.2, 14, 1.8, 17, 2.8];
 const C_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 2.6, 14, 3.4, 17, 4.8];
@@ -126,6 +149,7 @@ function clampPadding(pad) {
  *   onBlankClick?: () => void,
  *   onPick?: (p: {lat: number, lon: number}) => void,
  *   onHover?: (hit: null | {type: 'line'|'stop', key: string, point: {x: number, y: number}}) => void,
+ *   onBasemapChange?: (visible: boolean) => void,
  * }} handlers
  */
 export function createMapView(container, handlers = {}) {
@@ -137,6 +161,8 @@ export function createMapView(container, handlers = {}) {
     pickMode: false,
     entries: [], // 每条线路的图层：{ key, srcId, casId, lnId }
     bakedZoom: NaN, // renderSegments 是按这个缩放级别烘焙的像素→米换算
+    basemapVisible: true, // 底图是否显示
+    baseVis: new Map(), // 隐藏底图前各图层原本的 visibility / 背景色，展开时还原
   };
   let styleReady = false;
   let fallbackIndex = 0;
@@ -158,6 +184,77 @@ export function createMapView(container, handlers = {}) {
   map.keyboard?.disableRotation?.();
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
   map.addControl(new maplibregl.ScaleControl({ unit: 'metric', maxWidth: 110 }), 'bottom-right');
+
+  /* ---------------- 底图开关 ---------------- */
+
+  /**
+   * 隐藏底图：把样式里所有「非我们绘制」的图层设为不可见，背景层换成纯深色。
+   * 效果是地图上只剩公交线网、半径圆和站点，不被底图配色/路网干扰；
+   * 隐藏期间底图瓦片也不再请求，恢复显示时会重新拉取。
+   */
+  function applyBasemapVisibility() {
+    if (!styleReady) return;
+    const visible = state.basemapVisible;
+    const layers = map.getStyle?.()?.layers || [];
+    for (const layer of layers) {
+      const id = layer.id;
+      if (isOwnLayer(id)) continue;
+      if (layer.type === 'background') {
+        // 背景层负责铺底色：保留图层，只把颜色换成纯色
+        if (!visible) {
+          if (!state.baseVis.has(id)) {
+            state.baseVis.set(id, map.getPaintProperty(id, 'background-color') || '#ffffff');
+          }
+          map.setPaintProperty(id, 'background-color', BG_DARK);
+        } else {
+          const orig = state.baseVis.get(id);
+          if (orig) map.setPaintProperty(id, 'background-color', orig);
+          state.baseVis.delete(id);
+        }
+        continue;
+      }
+      if (!visible) {
+        if (!state.baseVis.has(id)) {
+          state.baseVis.set(id, layer.layout?.visibility || 'visible');
+        }
+        if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
+      } else {
+        const orig = state.baseVis.get(id);
+        if (orig && map.getLayer(id)) map.setLayoutProperty(id, 'visibility', orig);
+        state.baseVis.delete(id);
+      }
+    }
+    container.classList.toggle('basemap-off', !visible);
+  }
+
+  const basemapBtn = document.createElement('button');
+  // maplibregl-ctrl 让角标容器把指针事件交给我们（角标容器本身是 pointer-events:none）
+  basemapBtn.className = 'nb-basemap-btn maplibregl-ctrl';
+  basemapBtn.type = 'button';
+
+  function updateBasemapButton() {
+    const visible = state.basemapVisible;
+    basemapBtn.innerHTML = visible ? ICON_MAP : ICON_MAP_OFF;
+    basemapBtn.title = visible ? '隐藏底图，只看线路' : '显示底图';
+    basemapBtn.setAttribute('aria-label', basemapBtn.title);
+    basemapBtn.setAttribute('aria-pressed', visible ? 'true' : 'false');
+    basemapBtn.classList.toggle('is-off', !visible);
+  }
+
+  basemapBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setBasemapVisible(!state.basemapVisible);
+  });
+
+  map.addControl(
+    {
+      onAdd: () => basemapBtn,
+      onRemove: () => basemapBtn.remove(),
+    },
+    'top-right',
+  );
+  updateBasemapButton();
 
   /* ---------------- 底图兜底 ---------------- */
 
@@ -187,6 +284,10 @@ export function createMapView(container, handlers = {}) {
     pushScene();
     pushStops();
     applySelection();
+    // 换底图样式（兜底切换）后要重新按当前开关状态处理一次
+    state.baseVis.clear();
+    applyBasemapVisibility();
+    updateBasemapButton();
   });
 
   // 集束几何里的并排间距 / 集束区 / 绕行半径都按“屏幕像素 → 米”换算；视角停稳后缩放偏差超过 0.2 级就重烘焙
@@ -738,10 +839,20 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 对外 API ---------------- */
 
+  /** 显示/隐藏底图 */
+  function setBasemapVisible(visible) {
+    state.basemapVisible = !!visible;
+    applyBasemapVisibility();
+    updateBasemapButton();
+    handlers.onBasemapChange?.(state.basemapVisible);
+  }
+
   const api = {
     getMap: () => map,
     isPicking: () => state.pickMode,
     getBakedZoom: () => state.bakedZoom,
+    setBasemapVisible,
+    isBasemapVisible: () => state.basemapVisible,
 
     /** 切换查询中心/半径：更新圆与中心点，清掉旧线路并飞到新范围 */
     setScene(scene, { animate = true } = {}) {
