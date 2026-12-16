@@ -119,6 +119,8 @@ export const BASEMAP_ICONS = { on: ICON_MAP, off: ICON_MAP_OFF };
 // 并排的线路：细一点，留出白色描边
 const W_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 1.2, 14, 1.8, 17, 2.8];
 const C_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 2.6, 14, 3.4, 17, 4.8];
+// 候选线路（下一层可以选的）：比普通线路粗一点，但不会被隐藏
+const W_CAND = ['interpolate', ['linear'], ['zoom'], 11, 3.4, 14, 4.6, 17, 6.6];
 // 选中的线路：回到真实位置并加粗
 const W_SEL = ['interpolate', ['linear'], ['zoom'], 11, 2.8, 14, 4.4, 17, 6.6];
 const C_SEL = ['interpolate', ['linear'], ['zoom'], 11, 5.2, 14, 7.2, 17, 10.2];
@@ -192,6 +194,7 @@ export function createMapView(container, handlers = {}) {
     model: null,
     byKey: new Map(),
     selection: { lineKeys: new Set(), stopKeys: new Set() }, // 多级选择栈里的线路 / 站点
+    candidates: new Set(), // 下一层可选项（比如选中站点后服务该站的线路）
     pickMode: false,
     entries: [], // 每条线路的图层：{ key, srcId, casId, lnId }
     bakedZoom: NaN, // renderSegments 是按这个缩放级别烘焙的像素→米换算
@@ -669,8 +672,10 @@ export function createMapView(container, handlers = {}) {
     if (!map.getLayer?.('sel-casing')) return;
     // 其它线路保持原样：不再压暗，选中的线路由 sel-line 图层加粗叠加在上面
     for (const e of state.entries) {
+      const cand = state.candidates.has(e.key);
       map.setPaintProperty(e.lnId, 'line-opacity', 0.95);
-      map.setPaintProperty(e.casId, 'line-opacity', 0.86);
+      map.setPaintProperty(e.lnId, 'line-width', cand ? W_CAND : W_BUNDLE);
+      map.setPaintProperty(e.casId, 'line-opacity', cand ? 0.9 : 0.86);
     }
 
     // 选中线路上的站保持醒目，其余略微弱化（不隐藏）
@@ -1042,6 +1047,12 @@ export function createMapView(container, handlers = {}) {
       if (model && shouldFit) {
         fit({ lat: model.center.lat, lon: model.center.lon, radius: model.radius }, animate);
       }
+    },
+
+    /** 设置候选线路（下一层可选项）：只是加粗一点，其它线路照常显示 */
+    setCandidates(keys) {
+      state.candidates = new Set(keys || []);
+      if (styleReady) applyEmphasis();
     },
 
     /** 设置多级选择：lineKeys / stopKeys 可以是多个（叠加显示） */

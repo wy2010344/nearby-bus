@@ -850,8 +850,15 @@ function syncSelFields() {
 function afterSelect() {
   syncSelFields();
   mapView.setSelection({ lineKeys: selLines(), stopKeys: selStops() });
-  renderAll();
+  // 下一层的候选：顶层是站点时，把服务该站的线路在地图上加粗提示（其它线路照常显示）
   const top = selTop();
+  const cand = [];
+  if (top?.kind === 'stop') {
+    const st = state.stopByKey.get(top.key) || state.alongStopByKey.get(top.key);
+    for (const k of st?.lines || []) cand.push(k);
+  }
+  mapView.setCandidates(cand);
+  renderAll();
   if (top?.kind === 'line') scrollRowIntoView(`[data-line="${sel(top.key)}"]`);
   else if (top?.kind === 'stop') scrollRowIntoView(`[data-stop="${sel(top.key)}"]`);
 }
@@ -1585,27 +1592,53 @@ function renderSelChain() {
     return;
   }
   box.hidden = false;
-  box.replaceChildren(
-    ...stack.map((item, i) => {
-      const isLine = item.kind === 'line';
-      const line = isLine ? state.lineByKey.get(item.key) : null;
-      const stop = isLine ? null : state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
-      const label = isLine ? `线 ${line?.badge ?? ''}` : `站 ${stop?.name || '未命名'}`;
-      return h(
+  const chips = stack.map((item, i) => {
+    const isLine = item.kind === 'line';
+    const line = isLine ? state.lineByKey.get(item.key) : null;
+    const stop = isLine ? null : state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
+    const label = isLine ? line?.badge ?? '线路' : stop?.name || '未命名站点';
+    const dot = isLine && line ? h('i', { class: 'chain-dot', style: { background: displayColor(line) } }) : null;
+    return h(
+      'span',
+      { class: `chain-chip${isLine ? ' is-line' : ' is-stop'}${i === stack.length - 1 ? ' is-last' : ''}` },
+      h(
         'button',
         {
-          class: `chain-chip${isLine ? ' is-line' : ' is-stop'}`,
+          class: 'chain-main',
           type: 'button',
           title: i === stack.length - 1 ? '当前层级' : '切回这一层（更深的选择会被清掉）',
           onClick: () => {
-            if (i === stack.length - 1) return;
             state.selStack = stack.slice(0, i + 1);
             afterSelect();
           },
         },
+        dot,
         label,
-      );
-    }),
+      ),
+      h(
+        'button',
+        {
+          class: 'chain-x',
+          type: 'button',
+          title: '去掉这一层（更深的一起去掉）',
+          'aria-label': `去掉 ${label}`,
+          onClick: () => {
+            state.selStack = stack.slice(0, i);
+            afterSelect();
+          },
+        },
+        '×',
+      ),
+    );
+  });
+  box.replaceChildren(
+    h('span', { class: 'chain-label' }, '已选'),
+    ...chips,
+    h(
+      'button',
+      { class: 'chain-clear', type: 'button', title: '清空全部选择', onClick: () => clearSelection() },
+      '清空',
+    ),
   );
 }
 
