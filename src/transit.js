@@ -246,7 +246,7 @@ export function buildModel(raw, { lat, lon, radius }) {
 
     // 半径内没有这个方向的站点：不画该方向任何轨迹
     if (!memberKeys.length) {
-      line.dirs.push({ relId: el.id, dir, from, to, segCount: 0, stopKeys: [] });
+      line.dirs.push({ relId: el.id, dir, from, to, segCount: 0, stopKeys: [], segRange: null });
       continue;
     }
 
@@ -281,7 +281,7 @@ export function buildModel(raw, { lat, lon, radius }) {
     // 几何缺失（例如只标了站点成员没有 way）时没法截断，但仍保留站点引用
     if (!routeWays.length) {
       const segCount = 0;
-      line.dirs.push({ relId: el.id, dir, from, to, segCount, stopKeys: orderedStopKeys });
+      line.dirs.push({ relId: el.id, dir, from, to, segCount, stopKeys: orderedStopKeys, segRange: null });
       for (const sk of orderedStopKeys) {
         if (!line.stopKeySet.has(sk)) {
           line.stopKeySet.add(sk);
@@ -295,6 +295,7 @@ export function buildModel(raw, { lat, lon, radius }) {
     // 截掉驶入该站之前的路径（进站轨迹不展示），保留从投影点起的后半段。
     const relSegs = [];
     const keptWayIds = new Set();
+    const segStart = line.segments.length;
     if (positioned.length) {
       const first = positioned[0].hit;
       for (let wi = first.wi; wi < routeWays.length; wi++) {
@@ -321,6 +322,7 @@ export function buildModel(raw, { lat, lon, radius }) {
       }
     }
 
+    for (const seg of relSegs) line.segments.push(seg);
     line.dirs.push({
       relId: el.id,
       dir,
@@ -328,8 +330,9 @@ export function buildModel(raw, { lat, lon, radius }) {
       to,
       segCount: relSegs.length,
       stopKeys: orderedStopKeys,
+      // 该方向在 line.segments 里的段范围 [start, end)；null 表示没有可画的几何
+      segRange: relSegs.length ? [segStart, line.segments.length] : null,
     });
-    for (const seg of relSegs) line.segments.push(seg);
     for (const wref of keptWayIds) line.wayIds.add(wref);
     for (const sk of orderedStopKeys) {
       if (!line.stopKeySet.has(sk)) {

@@ -10,6 +10,7 @@ import { buildCityQuery } from '../src/overpass.js';
 import { CITIES, findCity } from '../src/cities.js';
 import { assignColors, makeCandidates } from '../src/colors.js';
 import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
+import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const raw = JSON.parse(await readFile(resolve(root, 'data/demo-raw.json'), 'utf8'));
@@ -128,6 +129,181 @@ check(
   check(ratio >= 0.85, '共线段线路对大多被横向错开');
 }
 check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位置足够多样');
+
+// 集束：停靠线路收拢经过站点节点；只路过不停靠的线路绕开节点
+{
+  const zoom = 16.5;
+  const m = buildModel(raw, center);
+  assignColors(
+    m.lines.map((l) => l.key),
+    buildConflictGraph(m.lines),
+  );
+  assignOffsets(m.lines, center);
+  bundleModel(m, zoom);
+  const snapshot = JSON.stringify(m.lines.map((l) => l.renderSegments));
+  bundleModel(m, zoom);
+  check(JSON.stringify(m.lines.map((l) => l.renderSegments)) === snapshot, '集束结果确定（重复烘焙一致）');
+
+  const mpp = metersPerPixel(center.lat, zoom);
+  const clearM = BUNDLE_DEFAULTS.clearPx * mpp;
+  const cos = Math.cos((center.lat * Math.PI) / 180);
+  const mx = 111195 * cos;
+  const my = 111195;
+  const toXY = (lon, lat) => [(lon - center.lon) * mx, (lat - center.lat) * my];
+  const distToXY = (seg, p) => {
+    let best = Infinity;
+    let prev = seg[0];
+    for (let i = 1; i < seg.length; i++) {
+      const cur = seg[i];
+      const dx = cur[0] - prev[0];
+      const dy = cur[1] - prev[1];
+      const l2 = dx * dx + dy * dy;
+      let t = l2 > 0 ? ((p[0] - prev[0]) * dx + (p[1] - prev[1]) * dy) / l2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      best = Math.min(best, Math.hypot(p[0] - (prev[0] + t * dx), p[1] - (prev[1] + t * dy)));
+      prev = cur;
+    }
+    return best;
+  };
+  const distToSegs = (segs, p) => {
+    let best = Infinity;
+    for (const seg of segs) best = Math.min(best, distToXY(seg.map((q) => toXY(q[0], q[1])), p));
+    return best;
+  };
+  // 烘焙前：原始几何 + 像素偏移（换算成米）到节点的距离
+  const preDist = (l, p) => {
+    const ox = (l.offset?.[0] || 0) * mpp;
+    const oy = -(l.offset?.[1] || 0) * mpp;
+    let best = Infinity;
+    for (const seg of l.segments) best = Math.min(best, distToXY(seg.map((q) => { const xy = toXY(q[0], q[1]); return [xy[0] + ox, xy[1] + oy]; }), p));
+    return best;
+  };
+
+  check(
+    m.lines.every((l) => Array.isArray(l.renderSegments) && l.renderSegments.length === l.dirs.filter((d) => d.segRange).length),
+    '每个有几何的方向都生成一段集束后的折线',
+  );
+  check(
+    m.lines.every((l) => l.renderSegments.every((seg) => seg.length >= 2 && seg.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1])))),
+    '集束几何坐标有效',
+  );
+
+  // 1) 停靠该站的线路：渲染几何精确经过站点节点（同一个坐标）
+  let serveMax = 0;
+  for (const l of m.lines) {
+    for (const s of m.stops) {
+      if (!l.stopKeySet.has(s.key)) continue;
+      serveMax = Math.max(serveMax, distToSegs(l.renderSegments, toXY(s.lon, s.lat)));
+    }
+  }
+  console.log(`集束：停靠线路到站节点最大偏差 ${serveMax.toFixed(3)} m；绕行半径 ${clearM.toFixed(2)} m（zoom ${zoom}）`);
+  check(serveMax <= 0.3, '停靠该站的每条线路都精确经过同一个站点节点（≤0.3 m）');
+
+  // 2) 只路过不停靠的线路：绕在绕行圆外；原先会穿进圆的确实被改道
+  let passMin = Infinity;
+  let triggered = 0;
+  let bypassErr = 0;
+  for (const l of m.lines) {
+    for (const s of m.stops) {
+      if (l.stopKeySet.has(s.key)) continue;
+      const p = toXY(s.lon, s.lat);
+      const d = distToSegs(l.renderSegments, p);
+      passMin = Math.min(passMin, d);
+      if (preDist(l, p) < clearM - 0.05) {
+        triggered++;
+        bypassErr = Math.max(bypassErr, Math.abs(d - clearM));
+      }
+    }
+  }
+  check(
+    passMin >= clearM - 0.3,
+    `只路过不停靠的线路都绕在节点外（最近 ${passMin.toFixed(2)} m，绕行半径 ${clearM.toFixed(2)} m，差值来自圆弧弦高）`,
+  );
+  check(
+    triggered > 0 && bypassErr <= 0.3,
+    `示例中 ${triggered} 处原本会碰节点的过站线路被改道绕行（最大偏差 ${bypassErr.toFixed(2)} m）`,
+  );
+
+  // 结果与线路输入顺序无关（每条线的集束/绕行只依赖自身几何和站点集合）
+  const mRev = buildModel(raw, center);
+  assignColors(
+    mRev.lines.map((l) => l.key),
+    buildConflictGraph(mRev.lines),
+  );
+  assignOffsets(mRev.lines, center);
+  const reversed = [...mRev.lines].reverse();
+  bundleModel({ ...mRev, lines: reversed }, zoom);
+  check(
+    reversed.every((l) => JSON.stringify(l.renderSegments) === JSON.stringify(m.lines.find((x) => x.key === l.key).renderSegments)),
+    '集束结果与线路输入顺序无关',
+  );
+
+  // 合成几何：两条共线线路停靠同一站 → 收拢到同一节点，离开集束区后恢复并排间距
+  const lat0 = center.lat;
+  const lon0 = center.lon;
+  const LL = (x, y) => [lon0 + x / mx, lat0 + y / my];
+  const mkStop = (key, x, y) => {
+    const [lon, lat] = LL(x, y);
+    return { key, name: key, lon, lat, dist: 0, inRadius: true, lines: [] };
+  };
+  const mkLine = (key, pts, { stops = [], offset = [0, 0], serve = [] } = {}) => ({
+    key,
+    badge: key,
+    title: key,
+    color: '#000000',
+    segments: [pts.map(([x, y]) => LL(x, y))],
+    dirs: [{ relId: 1, dir: '', segRange: [0, 1], stopKeys: stops }],
+    stopKeySet: new Set(serve),
+    stopKeys: [...serve],
+    offset,
+  });
+  const synthetic = (stops, lines) => ({ center: { lat: lat0, lon: lon0 }, radius: 500, stops, lines });
+  const yAtX = (seg, x) => {
+    const xy = seg.map((q) => toXY(q[0], q[1]));
+    for (let i = 1; i < xy.length; i++) {
+      const a = xy[i - 1];
+      const b = xy[i];
+      if ((a[0] - x) * (b[0] - x) <= 0 && Math.abs(b[0] - a[0]) > 1e-9) {
+        return a[1] + ((x - a[0]) / (b[0] - a[0])) * (b[1] - a[1]);
+      }
+    }
+    return null;
+  };
+  {
+    const road = [[-100, 0], [100, 0]];
+    const sNode = mkStop('s1', 0, 4);
+    const A = mkLine('A', road, { stops: ['s1'], offset: [0, 0], serve: ['s1'] });
+    const B = mkLine('B', road, { stops: ['s1'], offset: [0, 4.6], serve: ['s1'] });
+    bundleModel(synthetic([sNode], [A, B]), zoom);
+    const node = toXY(sNode.lon, sNode.lat);
+    check(
+      distToSegs(A.renderSegments, node) <= 0.15 && distToSegs(B.renderSegments, node) <= 0.15,
+      '共线且停靠同一站的两条线收拢经过同一节点（合成直线）',
+    );
+    const sepFar = Math.abs(yAtX(A.renderSegments[0], 40) - yAtX(B.renderSegments[0], 40));
+    const sepNear = Math.abs(yAtX(A.renderSegments[0], 2) - yAtX(B.renderSegments[0], 2));
+    check(Math.abs(sepFar - 4.6 * mpp) <= 0.12, `离开节点集束区后恢复并排间距（${sepFar.toFixed(2)} m ≈ 4.6 px）`);
+    check(sepNear < sepFar * 0.6, '节点附近线路间距明显小于路段上的并排间距（向节点收拢）');
+  }
+  {
+    // 穿过站节点的“过站不停”线路：绕行到圆外，且统一从行进方向右侧绕过（向东 → 南侧）
+    const sNode = mkStop('s1', 0, 0);
+    const P = mkLine('P', [[-50, 0], [50, 0]]);
+    bundleModel(synthetic([sNode], [P]), zoom);
+    const seg = P.renderSegments[0];
+    const dmin = distToSegs([seg], [0, 0]);
+    check(dmin >= clearM - 0.3 && dmin <= clearM + 0.05, `过站不停线路绕过节点（中心线离节点 ${dmin.toFixed(2)} m ≈ ${clearM.toFixed(2)} m）`);
+    const near = seg.map((q) => toXY(q[0], q[1])).filter(([x]) => Math.abs(x) < clearM * 0.2);
+    check(near.length > 0 && near.every(([, y]) => y < -clearM * 0.9), '正穿节点时按行进方向右侧绕行（向东行驶走南侧）');
+    // 更靠南的过站线路离节点足够远，保持原路径
+    const Q = mkLine('Q', [[-50, -30], [50, -30]]);
+    bundleModel(synthetic([sNode], [Q]), zoom);
+    const same =
+      Q.renderSegments[0].length === Q.segments[0].length &&
+      Q.renderSegments[0].every((p, i) => Math.abs(p[0] - Q.segments[0][i][0]) < 1e-6 && Math.abs(p[1] - Q.segments[0][i][1]) < 1e-6);
+    check(same, '离节点足够远的过站线路保持原路径不变');
+  }
+}
 
 // 城市级数据里混有全城站台：构建模型时按当前半径裁剪，线路也只记录半径内站点
 {

@@ -1,12 +1,14 @@
 /**
- * MapLibre 地图视图：底图 + 半径圆 + 线路（每条线独立图层、可微偏移）+ 站点 + 选中高亮。
+ * MapLibre 地图视图：底图 + 半径圆 + 线路（每条线独立图层，集束/绕行后的几何）+ 站点 + 选中高亮。
  *
  * 为什么每条线路一个图层：同一路段常有多条公交线完全重叠，如果画在同一个图层里，
- * 只能看到最上层那一条的颜色。这里给每条线一个 GeoJSON 源 + 两个图层（白描边 + 彩色线），
- * 用 line-translate 让共路段的线路在屏幕上错开几像素，彩色带状并排显示。
- * 同时，命中检测不再依赖图层委托，而是自己做（按像素距离找最近的那条“错开后的线”）。
+ * 只能看到最上层那一条的颜色。这里给每条线一个 GeoJSON 源 + 两个图层（白描边 + 彩色线）。
+ * 共线并排偏移、站点集束（停靠线路收拢到站节点）与过站绕行都在 bundling.js 里烘焙进
+ * line.renderSegments（按当前 zoom 的像素尺寸换算成米），缩放结束后重算并刷新数据源。
+ * 命中检测不依赖图层委托，而是按屏幕像素距离找最近的那条线。
  */
 import * as maplibregl from '../vendor/maplibre-gl.mjs';
+import { bundleModel } from './bundling.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 const ACCENT = '#ff6a2b';
@@ -133,7 +135,8 @@ export function createMapView(container, handlers = {}) {
     byKey: new Map(),
     selection: { lineKey: null, stopKey: null },
     pickMode: false,
-    entries: [], // 每条线路的图层：{ key, srcId, casId, lnId, offset }
+    entries: [], // 每条线路的图层：{ key, srcId, casId, lnId }
+    bakedZoom: NaN, // renderSegments 是按这个缩放级别烘焙的像素→米换算
   };
   let styleReady = false;
   let fallbackIndex = 0;
@@ -177,12 +180,28 @@ export function createMapView(container, handlers = {}) {
   map.on('style.load', () => {
     styleReady = true;
     clearTimeout(fallbackTimer);
+    // 样式还没加载完时用户就缩放/切了底图的话，这里按当前 zoom 补一次烘焙
+    maybeRebake();
     ensureOverlay();
     syncBundleLayers();
     pushScene();
     pushStops();
     applySelection();
   });
+
+  // 集束几何里的并排间距 / 集束区 / 绕行半径都按“屏幕像素 → 米”换算；视角停稳后缩放偏差超过 0.2 级就重烘焙
+  //（zoomend 与 moveend 都监听：缩放的停在一般由 zoomend 通知，惯性/动画被打断时 moveend 兜底）
+  function maybeRebake() {
+    const model = state.model;
+    if (!model) return;
+    const z = map.getZoom();
+    if (Number.isFinite(state.bakedZoom) && Math.abs(z - state.bakedZoom) < 0.2) return;
+    state.bakedZoom = z;
+    bundleModel(model, z);
+    if (styleReady) refreshBundleData();
+  }
+  map.on('zoomend', maybeRebake);
+  map.on('moveend', maybeRebake);
 
   map.on('error', (e) => {
     if (styleReady) return;
@@ -307,8 +326,11 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 每条线路一个源 + 图层 ---------------- */
 
+  /** 线路最终画出来的几何：集束后的 renderSegments；还没烘焙时退回原始 segments */
+  const lineRenderSegments = (line) => (Array.isArray(line.renderSegments) ? line.renderSegments : line.segments);
+
   function lineFeatures(line) {
-    return line.segments.map((seg) => ({
+    return lineRenderSegments(line).map((seg) => ({
       type: 'Feature',
       properties: { lineKey: line.key, color: line.color },
       geometry: { type: 'LineString', coordinates: seg },
@@ -329,11 +351,10 @@ export function createMapView(container, handlers = {}) {
     const model = state.model;
     if (!model || !map.getLayer?.('sel-casing')) return;
     model.lines.forEach((line, i) => {
-      if (!line.segments.length) return;
+      if (!lineRenderSegments(line).length) return;
       const srcId = `nb-ln-src-${i}`;
       const casId = `nb-ln-cas-${i}`;
       const lnId = `nb-ln-${i}`;
-      const off = Array.isArray(line.offset) ? line.offset : [0, 0];
       map.addSource(srcId, {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: lineFeatures(line) },
@@ -348,8 +369,6 @@ export function createMapView(container, handlers = {}) {
             'line-color': '#ffffff',
             'line-opacity': 0.86,
             'line-width': C_BUNDLE,
-            'line-translate': off,
-            'line-translate-anchor': 'viewport',
           },
         },
         'sel-casing',
@@ -364,14 +383,22 @@ export function createMapView(container, handlers = {}) {
             'line-color': line.color,
             'line-opacity': 0.95,
             'line-width': W_BUNDLE,
-            'line-translate': off,
-            'line-translate-anchor': 'viewport',
           },
         },
         'sel-casing',
       );
-      state.entries.push({ key: line.key, srcId, casId, lnId, offset: off });
+      state.entries.push({ key: line.key, srcId, casId, lnId });
     });
+  }
+
+  /** 缩放重烘焙后只替换各线路源的数据（不重建图层） */
+  function refreshBundleData() {
+    for (const e of state.entries) {
+      const line = state.byKey.get(e.key);
+      const src = map.getSource(e.srcId);
+      if (line && src) src.setData({ type: 'FeatureCollection', features: lineFeatures(line) });
+    }
+    if (state.selection.lineKey) applySelection();
   }
 
   /* ---------------- 数据 → GeoJSON ---------------- */
@@ -516,10 +543,10 @@ export function createMapView(container, handlers = {}) {
   }
 
   const bboxCache = new WeakMap();
-  function lineBoxes(line) {
-    let boxes = bboxCache.get(line);
+  function lineBoxes(segs) {
+    let boxes = bboxCache.get(segs);
     if (!boxes) {
-      boxes = line.segments.map((seg) => {
+      boxes = segs.map((seg) => {
         let minX = Infinity;
         let minY = Infinity;
         let maxX = -Infinity;
@@ -532,7 +559,7 @@ export function createMapView(container, handlers = {}) {
         }
         return [minX, minY, maxX, maxY];
       });
-      bboxCache.set(line, boxes);
+      bboxCache.set(segs, boxes);
     }
     return boxes;
   }
@@ -540,17 +567,15 @@ export function createMapView(container, handlers = {}) {
   function distToEntry(point, entry) {
     const line = state.byKey.get(entry.key);
     if (!line) return Infinity;
-    const off = entry.key === state.selection.lineKey ? [0, 0] : entry.offset;
-    const ox = off[0] || 0;
-    const oy = off[1] || 0;
+    const segs = lineRenderSegments(line);
     const px = point.x;
     const py = point.y;
-    // 粗筛：把光标按偏移反推回经纬度，只对附近容差内的路段做逐点投影
-    const ll = map.unproject([px - ox, py - oy]);
+    // 粗筛：把光标反投影回经纬度，只对附近容差内的路段做逐点投影（集束/偏移已烘焙进几何）
+    const ll = map.unproject([px, py]);
     const tolDeg = ((24 / (512 * 2 ** map.getZoom())) * 360) * 2;
-    const boxes = lineBoxes(line);
+    const boxes = lineBoxes(segs);
     let best = Infinity;
-    for (let s = 0; s < line.segments.length; s++) {
+    for (let s = 0; s < segs.length; s++) {
       const b = boxes[s];
       if (
         ll.lng < b[0] - tolDeg ||
@@ -560,14 +585,14 @@ export function createMapView(container, handlers = {}) {
       ) {
         continue;
       }
-      const seg = line.segments[s];
+      const seg = segs[s];
       let prevX = 0;
       let prevY = 0;
       let hasPrev = false;
       for (let i = 0; i < seg.length; i++) {
         const p = map.project(seg[i]);
-        const x = p.x + ox;
-        const y = p.y + oy;
+        const x = p.x;
+        const y = p.y;
         if (hasPrev) {
           const dx = x - prevX;
           const dy = y - prevY;
@@ -716,6 +741,7 @@ export function createMapView(container, handlers = {}) {
   const api = {
     getMap: () => map,
     isPicking: () => state.pickMode,
+    getBakedZoom: () => state.bakedZoom,
 
     /** 切换查询中心/半径：更新圆与中心点，清掉旧线路并飞到新范围 */
     setScene(scene, { animate = true } = {}) {
@@ -723,6 +749,7 @@ export function createMapView(container, handlers = {}) {
       state.model = null;
       state.byKey = new Map();
       state.selection = { lineKey: null, stopKey: null };
+      state.bakedZoom = NaN;
       if (styleReady) {
         pushScene();
         syncBundleLayers();
@@ -733,11 +760,16 @@ export function createMapView(container, handlers = {}) {
       fit(scene, animate);
     },
 
-    /** 填充线路与站点（model 为 null 表示清空） */
+    /** 填充线路与站点（model 为 null 表示清空）；按当前缩放烘焙集束几何 */
     setModel(model, { fit: shouldFit = false, animate = true } = {}) {
       state.model = model;
       state.byKey = new Map(model ? model.lines.map((l) => [l.key, l]) : []);
       state.selection = { lineKey: null, stopKey: null };
+      state.bakedZoom = NaN;
+      if (model) {
+        state.bakedZoom = map.getZoom();
+        bundleModel(model, state.bakedZoom);
+      }
       if (styleReady) {
         syncBundleLayers();
         pushStops();
