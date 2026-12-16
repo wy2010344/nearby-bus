@@ -112,9 +112,76 @@ const els = {
   btnLocate: $('btn-locate'),
   btnPick: $('btn-pick'),
   btnRefresh: $('btn-refresh'),
+  btnSheet: $('btn-sheet'),
+  sheetSummary: $('sheet-summary'),
+  sheetAction: $('sheet-action'),
   tip: $('tip'),
   toast: $('toast'),
 };
+
+/* ---------------- 移动端底部抽屉：收起 / 展开 ---------------- */
+
+const SHEET_PREF_KEY = 'nearby-bus:sheet-collapsed';
+const mqMobile = window.matchMedia('(max-width: 860px)');
+const isMobileSheet = () => mqMobile.matches;
+let sheetCollapsed = false;
+let pickCollapsedSheet = false; // 进入选点模式时是否由程序自动收起了面板
+
+function loadSheetPref() {
+  try {
+    return localStorage.getItem(SHEET_PREF_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveSheetPref(v) {
+  try {
+    localStorage.setItem(SHEET_PREF_KEY, v ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+}
+
+function renderSheet() {
+  if (!els.btnSheet) return;
+  const radiusText = state.radius >= 1000 ? `${state.radius / 1000} km` : `${state.radius} m`;
+  let sum = '';
+  if (state.loading) {
+    sum = state.loading.kind === 'city' ? '正在下载全市公交…' : '正在查询…';
+  } else if (state.model) {
+    const st = state.model.stats;
+    sum = `${st.stopCount} 站 · ${st.lineCount} 线 · ${radiusText}`;
+    if (state.selectedLine) {
+      const l = state.lineByKey.get(state.selectedLine);
+      if (l) sum = `已选 ${l.badge} 路 · ${st.lineCount} 线`;
+    } else if (state.selectedStop) {
+      const s = state.stopByKey.get(state.selectedStop);
+      if (s) sum = `${s.name} · ${s.lines.length} 条线经过`;
+    }
+  } else {
+    sum = `${radiusText} 范围`;
+  }
+  els.sheetSummary.textContent = sum;
+  els.sheetAction.textContent = sheetCollapsed ? '展开面板' : '收起看地图';
+  els.btnSheet.title = sheetCollapsed ? '展开面板' : '收起面板，查看整张地图';
+  els.btnSheet.setAttribute('aria-label', sheetCollapsed ? '展开线路面板' : '收起面板，查看整张地图');
+}
+
+function setSheetCollapsed(collapsed, { persist = true } = {}) {
+  sheetCollapsed = !!collapsed;
+  els.panel.classList.toggle('is-collapsed', sheetCollapsed);
+  document.body.classList.toggle('sheet-collapsed', sheetCollapsed);
+  els.btnSheet.setAttribute('aria-expanded', sheetCollapsed ? 'false' : 'true');
+  renderSheet();
+  if (persist) saveSheetPref(sheetCollapsed);
+}
+
+/** 面板展开后会挡住屏幕下半部分，重新框选当前范围，让圆落在可见区域里 */
+function refitForSheet() {
+  if (!isMobileSheet() || !state.model || state.loading) return;
+  mapView.fit({ lat: state.center.lat, lon: state.center.lon, radius: state.radius }, true);
+}
 
 /* ---------------- 状态 ---------------- */
 
@@ -140,12 +207,19 @@ let querySeq = 0;
 /* ---------------- 地图 ---------------- */
 
 const mapView = createMapView(els.map, {
-  onLineClick: (key) => selectLine(key),
-  onStopClick: (key) => selectStop(key),
+  onLineClick: (key) => {
+    selectLine(key);
+    // 移动端在地图上点线路后自动收起面板，直接看高亮线路
+    if (state.selectedLine && isMobileSheet()) setSheetCollapsed(true, { persist: false });
+  },
+  onStopClick: (key) => {
+    selectStop(key);
+    if (state.selectedStop && isMobileSheet()) setSheetCollapsed(true, { persist: false });
+  },
   onBlankClick: () => clearSelection(),
   onHover: (hit) => handleHover(hit),
   onPick: ({ lat, lon }) => {
-    setPickMode(false);
+    setPickMode(false, { keepSheet: true });
     state.center = { lat, lon };
     runQuery();
   },
@@ -534,12 +608,26 @@ function clearSelection() {
   renderAll();
 }
 
-function setPickMode(on) {
+function setPickMode(on, { keepSheet = false } = {}) {
+  const was = state.pickMode;
   state.pickMode = !!on;
   mapView.setPickMode(state.pickMode);
   els.btnPick.setAttribute('aria-pressed', state.pickMode ? 'true' : 'false');
   els.btnPick.querySelector('span').textContent = state.pickMode ? '点击地图…' : '地图选点';
-  if (state.pickMode) toast('点击地图任意位置，查询该点半径内的公交线网（Esc 取消）');
+  if (state.pickMode) {
+    toast('点击地图任意位置，查询该点半径内的公交线网（Esc 取消）');
+    // 选点时要能点到整张地图：移动端先收起底部面板
+    if (isMobileSheet() && !sheetCollapsed) {
+      pickCollapsedSheet = true;
+      setSheetCollapsed(true, { persist: false });
+    }
+  } else if (was) {
+    if (pickCollapsedSheet && !keepSheet && isMobileSheet()) {
+      setSheetCollapsed(false, { persist: false });
+      requestAnimationFrame(refitForSheet);
+    }
+    pickCollapsedSheet = false;
+  }
 }
 
 let toastTimer = 0;
@@ -1041,6 +1129,7 @@ function renderAll() {
   renderTabs();
   renderList();
   syncControls();
+  renderSheet();
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -1055,6 +1144,12 @@ function fillPresets() {
 
 function bindEvents() {
   els.btnLocate.addEventListener('click', locateMe);
+
+  els.btnSheet.addEventListener('click', () => {
+    const next = !sheetCollapsed;
+    setSheetCollapsed(next);
+    if (!next) requestAnimationFrame(refitForSheet);
+  });
 
   els.btnPick.addEventListener('click', () => setPickMode(!state.pickMode));
 
@@ -1121,6 +1216,9 @@ function bindEvents() {
 async function boot() {
   fillPresets();
   bindEvents();
+  // 窄屏：恢复上次的面板收起状态（默认展开）
+  setSheetCollapsed(isMobileSheet() && loadSheetPref(), { persist: false });
+  renderSheet();
   initPWA({ installTip: (msg) => toast(msg, 'info', 6200) });
   if (!loadDemo({ initial: true })) {
     renderAll();
