@@ -6,6 +6,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { buildModel, buildConflictGraph } from '../src/transit.js';
+import { buildCityQuery } from '../src/overpass.js';
+import { CITIES, findCity } from '../src/cities.js';
 import { assignColors, makeCandidates } from '../src/colors.js';
 import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
 
@@ -126,6 +128,39 @@ check(
   check(ratio >= 0.85, '共线段线路对大多被横向错开');
 }
 check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位置足够多样');
+
+// 城市级数据里混有全城站台：构建模型时按当前半径裁剪，线路也只记录半径内站点
+{
+  const synthetic = {
+    elements: [
+      { type: 'node', id: 9001, lat: center.lat + 0.01, lon: center.lon, tags: { name: '远处站', highway: 'bus_stop' } },
+      { type: 'node', id: 9002, lat: center.lat + 0.0005, lon: center.lon, tags: { name: '近处站', highway: 'bus_stop' } },
+      {
+        type: 'relation',
+        id: 9003,
+        tags: { type: 'route', route: 'bus', ref: 'T1', name: '测试线' },
+        members: [
+          { type: 'node', ref: 9001, role: 'stop' },
+          { type: 'node', ref: 9002, role: 'stop' },
+        ],
+      },
+    ],
+  };
+  const near = buildModel(synthetic, center);
+  check(near.stops.length === 1 && near.stops[0].key === 'n9002', '城市数据按当前半径裁剪站点');
+  check(near.lines.length === 1 && near.lines[0].stopKeys.join() === 'n9002', '线路只保留半径内站点');
+  const wide = buildModel(synthetic, { ...center, radius: 2000 });
+  check(wide.stops.length === 2, '放大半径后远处站重新出现');
+}
+
+// 城市范围与全市查询
+check(CITIES.length >= 6 && findCity(center.lat, center.lon)?.id === 'kunming', '城市范围包含昆明示例点');
+check(!findCity(1, 1), '范围外的点回退到按点查询');
+const cityQuery = buildCityQuery({ bbox: CITIES[0].bbox });
+check(
+  cityQuery.includes(CITIES[0].bbox.join(',')) && cityQuery.includes('[timeout:240]'),
+  '全市查询用城区 bbox 且放宽超时',
+);
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

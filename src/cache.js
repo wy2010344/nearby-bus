@@ -1,10 +1,13 @@
 /**
- * IndexedDB 查询缓存：Overpass 每次要 10~60 秒，同一地点 + 半径 6 小时内直接读缓存。
+ * IndexedDB 缓存：
+ *   overpass —— 按点查询（中心点 + 半径），6 小时内复用
+ *   cities  —— 城市级公交数据，一次下载后长期保留，只有用户点“更新数据”才刷新
  * 任何失败（隐私模式 / 配额不足）都静默忽略，不影响主流程。
  */
 const DB_NAME = 'nearby-bus';
-const STORE = 'overpass';
-const VERSION = 1;
+const STORE_POINT = 'overpass';
+const STORE_CITY = 'cities';
+const VERSION = 2;
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -12,7 +15,9 @@ function openDb() {
     const req = indexedDB.open(DB_NAME, VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      for (const name of [STORE_POINT, STORE_CITY]) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -28,21 +33,36 @@ function txDone(tx) {
   });
 }
 
+async function getRecord(store, key) {
+  const db = await openDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction(store, 'readonly').objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function putRecord(store, key, value) {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).put({ ...value, t: Date.now() }, key);
+    await txDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
 export async function cacheGet(key, maxAgeMs) {
   try {
-    const db = await openDb();
-    try {
-      const rec = await new Promise((resolve, reject) => {
-        const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      if (!rec || typeof rec.t !== 'number') return null;
-      if (Date.now() - rec.t > maxAgeMs) return null;
-      return rec;
-    } finally {
-      db.close();
-    }
+    const rec = await getRecord(STORE_POINT, key);
+    if (!rec || typeof rec.t !== 'number') return null;
+    if (Date.now() - rec.t > maxAgeMs) return null;
+    return rec;
   } catch {
     return null;
   }
@@ -50,15 +70,28 @@ export async function cacheGet(key, maxAgeMs) {
 
 export async function cacheSet(key, value) {
   try {
-    const db = await openDb();
-    try {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put({ ...value, t: Date.now() }, key);
-      await txDone(tx);
-    } finally {
-      db.close();
-    }
+    await putRecord(STORE_POINT, key, value);
   } catch {
     /* 配额不足等：忽略 */
+  }
+}
+
+/** 城市数据不设过期时间：只要用户没点更新，就一直用本地那份 */
+export async function cityGet(cityId) {
+  try {
+    const rec = await getRecord(STORE_CITY, `city:${cityId}`);
+    if (!rec?.res?.data?.elements || !Array.isArray(rec.res.data.elements)) return null;
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+export async function citySet(cityId, value) {
+  try {
+    await putRecord(STORE_CITY, `city:${cityId}`, value);
+    return true;
+  } catch {
+    return false;
   }
 }

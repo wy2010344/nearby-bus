@@ -16,6 +16,14 @@ export const OVERPASS_MIRRORS = [
   { name: 'overpass.private.coffee', url: 'https://overpass.private.coffee/api/interpreter', timeoutMs: 35_000 },
 ];
 
+// 全市下载比按点查询大几十倍（例如北京城区约 60 MB），超时放宽，优先用较稳的镜像
+const CITY_MIRRORS = [
+  { ...OVERPASS_MIRRORS[1], timeoutMs: 260_000 },
+  { ...OVERPASS_MIRRORS[0], timeoutMs: 260_000 },
+  { ...OVERPASS_MIRRORS[2], timeoutMs: 180_000 },
+  { ...OVERPASS_MIRRORS[3], timeoutMs: 180_000 },
+];
+
 export class OverpassError extends Error {
   constructor(message, attempts) {
     super(message);
@@ -84,7 +92,10 @@ async function requestOnce(mirror, query, outerSignal) {
       throw new Error('返回内容不是 JSON');
     }
     if (!json || !Array.isArray(json.elements)) throw new Error('响应缺少 elements');
-    if (json.remark && json.elements.length === 0) throw new Error(String(json.remark).slice(0, 120));
+    // Overpass 超时/限流时也会带上已查到的部分结果，不能把残缺数据当成成功缓存
+    if (json.remark && (/error|timed?\s*out|timeout|too many requests/i.test(json.remark) || json.elements.length === 0)) {
+      throw new Error(String(json.remark).slice(0, 160));
+    }
     return json;
   } catch (err) {
     if (outerSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -106,13 +117,12 @@ async function requestOnce(mirror, query, outerSignal) {
  * @param {(p: {mirror: string, attempt: number, round: number}) => void} [o.onProgress]
  * @returns {Promise<{data: any, mirror: string, elapsedMs: number, query: string}>}
  */
-export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
-  const query = buildQuery({ lat, lon, radius });
+async function requestWithMirrors(query, mirrors, { signal, onProgress, retryDelayMs = 3000 }) {
   const startedAll = performance.now();
   const errors = [];
   let attempt = 0;
   for (let round = 1; round <= 2; round++) {
-    for (const mirror of OVERPASS_MIRRORS) {
+    for (const mirror of mirrors) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       attempt++;
       onProgress?.({ mirror: mirror.name, attempt, round });
@@ -124,10 +134,39 @@ export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
         errors.push(`${mirror.name}: ${err?.message || err}`);
       }
     }
-    if (round === 1) await sleep(3000, signal);
+    if (round === 1) await sleep(retryDelayMs, signal);
   }
   throw new OverpassError(
     `所有 Overpass 镜像都失败了（共 ${attempt} 次尝试）：${errors.slice(-4).join('；')}`,
     errors,
   );
+}
+
+export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
+  const query = buildQuery({ lat, lon, radius });
+  return requestWithMirrors(query, OVERPASS_MIRRORS, { signal, onProgress });
+}
+
+/** 一次拉下整个城市城区的公交站 + 线路关系（几何完整），供本地长期复用 */
+export function buildCityQuery({ bbox }) {
+  const [s, w, n, e] = bbox;
+  const area = `${s},${w},${n},${e}`;
+  return `[out:json][timeout:240];
+(
+  node["highway"="bus_stop"](${area});
+  node["public_transport"~"^(platform|stop_position)$"]["bus"~"yes|trolleybus"](${area});
+  way["public_transport"="platform"]["bus"~"yes|trolleybus"](${area});
+)->.stops;
+(
+  rel(bn.stops)["type"="route"]["route"~"bus|trolleybus"];
+  rel(bw.stops)["type"="route"]["route"~"bus|trolleybus"];
+)->.routes;
+.stops out center;
+.routes out body geom;
+`;
+}
+
+export async function queryCityOverpass({ city, signal, onProgress }) {
+  const query = buildCityQuery({ bbox: city.bbox });
+  return requestWithMirrors(query, CITY_MIRRORS, { signal, onProgress, retryDelayMs: 5000 });
 }

@@ -38,12 +38,14 @@ export function buildModel(raw, { lat, lon, radius }) {
     if (typeof sLat !== 'number' || typeof sLon !== 'number') continue;
     const key = (el.type === 'node' ? 'n' : 'w') + el.id;
     if (stopByKey.has(key)) continue;
+    const dist = Math.round(haversine(lat, lon, sLat, sLon));
     const stop = {
       key,
       name: cleanText(el.tags?.name) || '未命名站点',
       lat: sLat,
       lon: sLon,
-      dist: Math.round(haversine(lat, lon, sLat, sLon)),
+      dist,
+      inRadius: dist <= radius + 1,
       lines: [],
     };
     stops.push(stop);
@@ -93,7 +95,9 @@ export function buildModel(raw, { lat, lon, radius }) {
       if (m.type === 'way') {
         line.wayIds.add(m.ref);
         const stopKey = 'w' + m.ref;
-        if (stopByKey.has(stopKey) && !orderedStopKeys.includes(stopKey)) orderedStopKeys.push(stopKey);
+        if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
+          orderedStopKeys.push(stopKey);
+        }
         const g = m.geometry;
         if (Array.isArray(g) && g.length > 1) {
           const pts = [];
@@ -108,7 +112,9 @@ export function buildModel(raw, { lat, lon, radius }) {
         }
       } else if (m.type === 'node') {
         const stopKey = 'n' + m.ref;
-        if (stopByKey.has(stopKey) && !orderedStopKeys.includes(stopKey)) orderedStopKeys.push(stopKey);
+        if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
+          orderedStopKeys.push(stopKey);
+        }
       }
     }
 
@@ -135,15 +141,17 @@ export function buildModel(raw, { lat, lon, radius }) {
     }
   }
 
-  const lines = [...lineMap.values()];
+  // 全市数据里绝大多数线路不经过当前半径：只保留真正停靠范围内站点的线路
+  const lines = [...lineMap.values()].filter((l) => l.stopKeys.length > 0);
   for (const line of lines) {
     for (const sk of line.stopKeys) {
       const st = stopByKey.get(sk);
       if (st && !st.lines.includes(line.key)) st.lines.push(line.key);
     }
   }
-  // 只保留真正有线路经过的站点（OSM 里有些孤立站台没被任何 route 关系引用）
-  const keptStops = stops.filter((s) => s.lines.length > 0);
+  // 城市级数据里会有全城站台：这里按当前半径裁剪，只保留有线路经过的站点
+  // （OSM 里也有些孤立站台没被任何 route 关系引用）
+  const keptStops = stops.filter((s) => s.inRadius && s.lines.length > 0);
   stops.length = 0;
   stops.push(...keptStops);
 

@@ -178,8 +178,10 @@ export function assignColors(keys, conflicts) {
     assigned[idx] = candidates[bestIndex];
   }
 
-  // 2) 局部搜索：两两交换颜色，只要能降低总罚分就换，直到无法改进
-  for (let iter = 0; iter < 400; iter++) {
+  // 2) 局部搜索：两两交换颜色，只要能降低总罚分就换，直到无法改进。
+  //    线路极多时（城市级数据 1 km 半径可能上百条）限制轮数，避免 O(n²·邻接·轮数) 过于耗时。
+  const maxIter = n <= 60 ? 400 : Math.max(10, Math.min(60, Math.floor(3600 / n)));
+  for (let iter = 0; iter < maxIter; iter++) {
     let best = null;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {

@@ -4,23 +4,24 @@
  * 流程：定位 / 选点 / 快捷地点 → 半径内公交站 → 经过的线路 → 不重复配色 → 叠在真实底图上
  * 数据：Overpass API（公共镜像，带本地 IndexedDB 缓存）+ 内置示例快照（data/demo-data.js，离线可用）
  */
-import { queryOverpass } from './overpass.js';
+import { queryOverpass, queryCityOverpass } from './overpass.js';
+import { findCity } from './cities.js';
 import { buildModel, buildConflictGraph } from './transit.js';
 import { assignColors } from './colors.js';
 import { assignOffsets } from './offsets.js';
-import { cacheGet, cacheSet } from './cache.js';
+import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
 import { createMapView } from './mapview.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_RADIUS = 500;
 
 const PRESETS = [
-  { id: 'kunming-nanping', label: '昆明 · 南屏街', lat: 25.0365, lon: 102.713 },
-  { id: 'beijing-qianmen', label: '北京 · 前门', lat: 39.8994, lon: 116.3956 },
-  { id: 'shanghai-renmin', label: '上海 · 人民广场', lat: 31.2304, lon: 121.4737 },
-  { id: 'guangzhou-beijinglu', label: '广州 · 北京路', lat: 23.1252, lon: 113.2694 },
-  { id: 'chengdu-tianfu', label: '成都 · 天府广场', lat: 30.657, lon: 104.0658 },
-  { id: 'chongqing-jiefangbei', label: '重庆 · 解放碑', lat: 29.5571, lon: 106.577 },
+  { id: 'kunming-nanping', label: '昆明 · 南屏街', lat: 25.0365, lon: 102.713, cityId: 'kunming' },
+  { id: 'beijing-qianmen', label: '北京 · 前门', lat: 39.8994, lon: 116.3956, cityId: 'beijing' },
+  { id: 'shanghai-renmin', label: '上海 · 人民广场', lat: 31.2304, lon: 121.4737, cityId: 'shanghai' },
+  { id: 'guangzhou-beijinglu', label: '广州 · 北京路', lat: 23.1252, lon: 113.2694, cityId: 'guangzhou' },
+  { id: 'chengdu-tianfu', label: '成都 · 天府广场', lat: 30.657, lon: 104.0658, cityId: 'chengdu' },
+  { id: 'chongqing-jiefangbei', label: '重庆 · 解放碑', lat: 29.5571, lon: 106.577, cityId: 'chongqing' },
 ];
 
 const ICONS = {
@@ -122,8 +123,8 @@ const state = {
   model: null,
   lineByKey: new Map(),
   stopByKey: new Map(),
-  source: null, // { kind: 'demo'|'live'|'cache', mirror, elapsedMs, osmTimestamp, capturedAt }
-  loading: null, // { controller, startedAt, mirror, attempt, tickTimer }
+  source: null, // { kind: 'demo'|'live'|'cache'|'city', ... }
+  loading: null, // { kind: 'city'|'point', controller, startedAt, mirror, attempt, tickTimer }
   error: null, // { message }
   hint: '',
   selectedLine: null,
@@ -145,7 +146,7 @@ const mapView = createMapView(els.map, {
   onPick: ({ lat, lon }) => {
     setPickMode(false);
     state.center = { lat, lon };
-    runLiveQuery();
+    runQuery();
   },
 });
 // 调试句柄：控制台可用 __nearbyBus.mapView / __nearbyBus.state 检查状态
@@ -307,16 +308,123 @@ function loadDemo({ initial = false } = {}) {
   return true;
 }
 
-async function runLiveQuery({ force = false } = {}) {
+function clearSceneState() {
+  state.model = null;
+  state.source = null;
+  state.lineByKey = new Map();
+  state.stopByKey = new Map();
+  state.selectedLine = null;
+  state.selectedStop = null;
+  state.tab = 'lines';
+}
+
+function endLoading(loading) {
+  if (state.loading === loading) state.loading = null;
+  clearInterval(loading.tickTimer);
+}
+
+function startLoading(kind, cityId = null) {
+  const controller = new AbortController();
+  const loading = {
+    kind,
+    cityId,
+    controller,
+    startedAt: performance.now(),
+    mirror: null,
+    attempt: 0,
+    tickTimer: 0,
+  };
+  state.loading = loading;
+  loading.tickTimer = setInterval(() => {
+    if (state.loading === loading) renderNotice();
+  }, 700);
+  return loading;
+}
+
+/** 统一查询入口：在城市范围内用城市数据（本地筛选），范围外回退到按点实时查询 */
+function runQuery({ force = false } = {}) {
   abortLive();
   const seq = ++querySeq;
   state.error = null;
   state.hint = '';
+  const city = findCity(state.center.lat, state.center.lon);
+  return city ? runCityScene(city, seq, force) : runPointScene(seq, force);
+}
+
+/** 用已缓存的城市数据，在当前中心点/半径上本地生成结果 */
+function applyCityRecord(city, record, { animate = true } = {}) {
+  state.selectedLine = null;
+  state.selectedStop = null;
+  mapView.setScene(
+    { lat: state.center.lat, lon: state.center.lon, radius: state.radius },
+    { animate },
+  );
+  applyRaw(record.res.data, {
+    kind: 'city',
+    label: city.label,
+    cityId: city.id,
+    mirror: record.res.mirror,
+    elapsedMs: record.res.elapsedMs,
+    osmTimestamp: record.res.osmTimestamp,
+    capturedAt: record.t,
+  });
+}
+
+/** 城市模式：本地有数据就直接用；没有（或用户点了更新）才下载整座城市 */
+async function runCityScene(city, seq, force) {
+  const cached = await cityGet(city.id);
+  if (seq !== querySeq) return;
+  if (cached && !force) {
+    applyCityRecord(city, cached);
+    return;
+  }
+
+  const { lat, lon } = state.center;
+  const radius = state.radius;
+  clearSceneState();
+  mapView.setScene({ lat, lon, radius });
+  const loading = startLoading('city', city.id);
+  renderAll();
+
+  try {
+    const res = await queryCityOverpass({
+      city,
+      signal: loading.controller.signal,
+      onProgress: (p) => {
+        if (seq !== querySeq) return;
+        loading.mirror = p.mirror;
+        loading.attempt = p.attempt;
+        renderNotice();
+      },
+    });
+    if (seq !== querySeq) return;
+    endLoading(loading);
+    const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
+    const value = {
+      res: { data: res.data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
+    };
+    const stored = await citySet(city.id, value);
+    if (seq !== querySeq) return;
+    if (!stored) toast('浏览器存储写入失败：本次数据只在当前页面有效', 'error', 5200);
+    applyCityRecord(city, { ...value, t: Date.now() });
+  } catch (err) {
+    if (seq !== querySeq) return;
+    endLoading(loading);
+    if (err?.name === 'AbortError') {
+      renderAll();
+      return;
+    }
+    state.error = { message: err?.message || String(err), kind: 'city' };
+    renderAll();
+  }
+}
+
+/** 城市范围外：保留原来的按点查询 + 6 小时 IndexedDB 缓存 */
+async function runPointScene(seq, force) {
   const { lat, lon } = state.center;
   const radius = state.radius;
   const key = `q:${lat.toFixed(5)},${lon.toFixed(5)},${radius}`;
 
-  // 1) 先看缓存（同一中心点 + 半径，6 小时内）
   if (!force) {
     const hit = await cacheGet(key, CACHE_TTL_MS);
     if (seq !== querySeq) return;
@@ -336,31 +444,17 @@ async function runLiveQuery({ force = false } = {}) {
   }
   if (seq !== querySeq) return;
 
-  // 2) 清空旧结果，进入加载态
-  state.model = null;
-  state.source = null;
-  state.lineByKey = new Map();
-  state.stopByKey = new Map();
-  state.selectedLine = null;
-  state.selectedStop = null;
-  state.tab = 'lines';
+  clearSceneState();
   mapView.setScene({ lat, lon, radius });
-
-  const controller = new AbortController();
-  const loading = { controller, startedAt: performance.now(), mirror: null, attempt: 0, tickTimer: 0 };
-  state.loading = loading;
-  loading.tickTimer = setInterval(() => {
-    if (seq === querySeq) renderNotice();
-  }, 700);
+  const loading = startLoading('point');
   renderAll();
 
-  // 3) 请求 Overpass（内部会按镜像逐个重试）
   try {
     const res = await queryOverpass({
       lat,
       lon,
       radius,
-      signal: controller.signal,
+      signal: loading.controller.signal,
       onProgress: (p) => {
         if (seq !== querySeq) return;
         loading.mirror = p.mirror;
@@ -369,8 +463,7 @@ async function runLiveQuery({ force = false } = {}) {
       },
     });
     if (seq !== querySeq) return;
-    state.loading = null;
-    clearInterval(loading.tickTimer);
+    endLoading(loading);
     const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
     cacheSet(key, {
       res: { data: res.data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
@@ -378,8 +471,7 @@ async function runLiveQuery({ force = false } = {}) {
     applyRaw(res.data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp });
   } catch (err) {
     if (seq !== querySeq) return;
-    state.loading = null;
-    clearInterval(loading.tickTimer);
+    endLoading(loading);
     if (err?.name === 'AbortError') {
       renderAll();
       return;
@@ -472,7 +564,7 @@ function locateMe() {
       } else {
         toast(`已定位（约 ±${Math.round(accuracy)} m），正在查询…`);
       }
-      runLiveQuery();
+      runQuery();
     },
     (err) => {
       state.locating = false;
@@ -543,18 +635,26 @@ function renderNotice() {
 
   if (loading) {
     const sec = Math.max(0, Math.round((performance.now() - loading.startedAt) / 1000));
+    const isCity = loading.kind === 'city';
+    const city = isCity ? findCity(state.center.lat, state.center.lon) : null;
+    const title = isCity
+      ? loading.mirror
+        ? `正在下载 ${city?.label || '当前城市'} 全市公交 · 节点 ${loading.mirror}`
+        : `正在准备下载 ${city?.label || '当前城市'} 全市公交数据…`
+      : loading.mirror
+        ? `正在查询 OpenStreetMap · 节点 ${loading.mirror}`
+        : '正在连接 Overpass 镜像…';
+    const detail = isCity
+      ? `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 一次拉取全城站点与线路，体积较大，下载后长期保存在本机`
+      : `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 公共节点通常需 10–60 秒，结果会缓存 6 小时`;
     els.notice.className = 'notice loading';
     els.notice.replaceChildren(
       h('div', { class: 'spinner', 'aria-hidden': 'true' }),
       h(
         'div',
         { class: 'notice-body' },
-        h('b', {}, loading.mirror ? `正在查询 OpenStreetMap · 节点 ${loading.mirror}` : '正在连接 Overpass 镜像…'),
-        h(
-          'small',
-          {},
-          `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 公共节点通常需 10–60 秒，结果会缓存 6 小时`,
-        ),
+        h('b', {}, title),
+        h('small', {}, detail),
       ),
       h(
         'button',
@@ -579,12 +679,12 @@ function renderNotice() {
     const demo = getDemo();
     els.notice.className = 'notice error';
     els.notice.replaceChildren(
-      h('b', {}, '实时查询没有成功'),
+      h('b', {}, error.kind === 'city' ? '城市数据下载失败' : '实时查询没有成功'),
       h('p', { title: error.message }, error.message),
       h(
         'div',
         { class: 'notice-actions' },
-        h('button', { class: 'btn', type: 'button', onClick: () => runLiveQuery({ force: true }) }, '重试'),
+        h('button', { class: 'btn', type: 'button', onClick: () => runQuery({ force: true }) }, '重试'),
         demo
           ? h('button', { class: 'btn', type: 'button', onClick: () => loadDemo() }, '载入内置示例')
           : null,
@@ -603,7 +703,7 @@ function renderNotice() {
         h('b', {}, hint),
         h('small', {}, 'Overpass 公共节点有时繁忙，可以重试，或先看内置示例。'),
       ),
-      h('button', { class: 'link-btn', type: 'button', onClick: () => runLiveQuery({ force: true }) }, '重试'),
+      h('button', { class: 'link-btn', type: 'button', onClick: () => runQuery({ force: true }) }, '重试'),
     );
     els.notice.hidden = false;
     return;
@@ -870,11 +970,22 @@ function renderList() {
 /* ---------------- 渲染：状态栏 / 页脚 ---------------- */
 
 function sourceText() {
-  if (state.loading) return '正在查询 Overpass 实时数据…';
-  if (state.error) return '实时查询失败 · 可重试或载入内置示例';
+  if (state.loading) {
+    return state.loading.kind === 'city' ? '正在下载城市公交数据…' : '正在查询 Overpass 实时数据…';
+  }
+  if (state.error) {
+    return state.error.kind === 'city'
+      ? '城市数据下载失败 · 可重试或载入内置示例'
+      : '实时查询失败 · 可重试或载入内置示例';
+  }
   if (state.hint) return '已取消查询';
   const s = state.source;
   if (!s) return '线路几何取自 OSM route 关系';
+  if (s.kind === 'city') {
+    const ageMs = s.capturedAt ? Math.max(0, Date.now() - new Date(s.capturedAt).getTime()) : 0;
+    const days = Math.floor(ageMs / 86_400_000);
+    return `城市数据 · ${s.label || ''} · 更新于 ${fmtTime(s.capturedAt)}${days >= 7 ? `（${days} 天前，可点刷新更新）` : ''} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
+  }
   if (s.kind === 'demo') {
     return `内置示例快照 · ${s.label || ''} · OSM 数据 ${fmtTime(s.osmTimestamp)} · 采集 ${fmtTime(s.capturedAt)}`;
   }
@@ -896,10 +1007,17 @@ function syncControls() {
     h('span', {}, `中心 ${state.center.lat.toFixed(5)}, ${state.center.lon.toFixed(5)}`),
     h('span', {}, `半径 ${state.radius >= 1000 ? `${state.radius / 1000} km` : `${state.radius} m`}`),
   );
+  const city = findCity(state.center.lat, state.center.lon);
+  const refreshLabel = city
+    ? `更新 ${city.label} 全市公交数据（重新下载并覆盖本机缓存）`
+    : '忽略缓存，重新实时查询当前位置';
+  els.btnRefresh.title = refreshLabel;
+  els.btnRefresh.setAttribute('aria-label', refreshLabel);
   els.btnRefresh.classList.toggle('is-busy', !!state.loading);
   els.btnRefresh.disabled = !!state.loading;
-  els.footSource.textContent = sourceText();
-  els.footSource.title = sourceText();
+  const src = sourceText();
+  els.footSource.textContent = src;
+  els.footSource.title = src;
 }
 
 function renderAll() {
@@ -915,8 +1033,7 @@ function renderAll() {
 function fillPresets() {
   els.selPreset.replaceChildren();
   for (const p of PRESETS) {
-    const demo = isDemoScene(p.lat, p.lon, DEFAULT_RADIUS);
-    els.selPreset.append(h('option', { value: p.id }, demo ? `${p.label}（内置示例）` : p.label));
+    els.selPreset.append(h('option', { value: p.id }, p.label));
   }
   els.selPreset.append(h('option', { value: '__custom', hidden: true }, '自定义位置'));
 }
@@ -928,30 +1045,50 @@ function bindEvents() {
 
   els.btnRefresh.addEventListener('click', () => {
     if (state.loading) return;
-    runLiveQuery({ force: true });
+    runQuery({ force: true });
   });
 
-  els.selPreset.addEventListener('change', () => {
+  els.selPreset.addEventListener('change', async () => {
     const p = PRESETS.find((x) => x.id === els.selPreset.value);
     if (!p) return;
     abortLive();
+    const seq = ++querySeq;
     state.center = { lat: p.lat, lon: p.lon };
     state.radius = DEFAULT_RADIUS;
+    // 已下过这座城市就直接用本机数据，不再请求网络
+    const city = findCity(p.lat, p.lon);
+    if (city) {
+      const rec = await cityGet(city.id);
+      if (seq !== querySeq) return;
+      if (rec) {
+        applyCityRecord(city, rec);
+        return;
+      }
+    }
     if (isDemoScene(p.lat, p.lon, DEFAULT_RADIUS)) loadDemo();
-    else runLiveQuery();
+    else runQuery();
   });
 
-  els.segRadius.addEventListener('click', (e) => {
+  els.segRadius.addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-radius]');
     if (!btn) return;
     const r = Number(btn.dataset.radius);
     if (!r || r === state.radius) return;
+    abortLive();
+    const seq = ++querySeq;
     state.radius = r;
-    if (isDemoScene(state.center.lat, state.center.lon, r)) {
-      loadDemo();
-    } else {
-      runLiveQuery();
+    // 城市数据一旦下载过，任何半径都从本机数据即时筛选
+    const city = findCity(state.center.lat, state.center.lon);
+    if (city) {
+      const rec = await cityGet(city.id);
+      if (seq !== querySeq) return;
+      if (rec) {
+        applyCityRecord(city, rec);
+        return;
+      }
     }
+    if (isDemoScene(state.center.lat, state.center.lon, r)) loadDemo();
+    else runQuery();
   });
 
   document.addEventListener('keydown', (e) => {
@@ -966,13 +1103,21 @@ function bindEvents() {
 
 /* ---------------- 启动 ---------------- */
 
-function boot() {
+async function boot() {
   fillPresets();
   bindEvents();
   if (!loadDemo({ initial: true })) {
     renderAll();
-    runLiveQuery();
+    runQuery();
+    return;
   }
+  // 之前下载过当前城市：打开页面就自动用本机数据替换内置示例，秒开且不联网
+  const seq = querySeq;
+  const city = findCity(state.center.lat, state.center.lon);
+  if (!city) return;
+  const rec = await cityGet(city.id);
+  if (seq !== querySeq || !rec) return;
+  applyCityRecord(city, rec, { animate: false });
 }
 
 boot();
