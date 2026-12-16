@@ -115,6 +115,7 @@ const els = {
   rngRadius: $('rng-radius'),
   coord: $('coord-line'),
   footSource: $('foot-source'),
+  selChain: $('sel-chain'),
   btnLocate: $('btn-locate'),
   btnPick: $('btn-pick'),
   btnRefresh: $('btn-refresh'),
@@ -160,12 +161,16 @@ function renderSheet() {
   } else if (state.model) {
     const st = state.model.stats;
     sum = `${st.stopCount} 站 · ${st.lineCount} 线 · ${radiusText}`;
-    if (state.selectedLine) {
-      const l = state.lineByKey.get(state.selectedLine);
-      if (l) sum = `已选 ${l.badge} 路 · ${st.lineCount} 线`;
-    } else if (state.selectedStop) {
-      const s = state.stopByKey.get(state.selectedStop);
-      if (s) sum = `${s.name} · ${s.lines.length} 条线经过`;
+    const chain = state.selStack.length;
+    if (chain) {
+      const top = selTop();
+      if (top?.kind === 'line') {
+        const l = state.lineByKey.get(top.key);
+        if (l) sum = `已选 ${l.badge} 路 · ${st.lineCount} 线${chain > 1 ? ` · ${chain} 层` : ''}`;
+      } else if (top?.kind === 'stop') {
+        const st = state.stopByKey.get(top.key) || state.alongStopByKey.get(top.key);
+        if (st) sum = `${st.name} · ${st.lines?.length ?? 0} 条线经过${chain > 1 ? ` · ${chain} 层` : ''}`;
+      }
     }
   } else {
     sum = `${radiusText} 范围`;
@@ -332,8 +337,10 @@ const state = {
   loading: null, // { kind: 'city'|'point', controller, startedAt, mirror, attempt, tickTimer }
   error: null, // { message }
   hint: '',
-  selectedLine: null,
-  selectedStop: null,
+  selectedLine: null, // 栈里最后一个「线路」层（兼容旧字段）
+  selectedStop: null, // 栈里最后一个「站点」层
+  selStack: [], // 多级选择栈：[{kind:'line'|'stop', key}]，层级规则 线路 → 该线的站 → 该站的线 → …
+  keepZoomNextMove: false, // 下次移动中心时只平移、不改缩放（避免连续选择时抖动）
   tab: 'lines',
   pickMode: false,
   locating: false,
@@ -393,7 +400,7 @@ const mapView = createMapView(els.map, {
   onLineClick: (key) => {
     selectLine(key);
     // 移动端在地图上点线路后自动收起面板，直接看高亮线路
-    if (state.selectedLine && isMobileSheet()) setSheetCollapsed(true, { persist: false });
+    if (state.selStack.length && isMobileSheet()) setSheetCollapsed(true, { persist: false });
   },
   onStopClick: (key) => {
     // 半径内的站：直接选中；沿途站点（半径外）：跳过去按当前半径重搜
@@ -570,6 +577,7 @@ function applyRaw(raw, source) {
   state.source = source;
   state.error = null;
   state.hint = '';
+  state.selStack = [];
   state.selectedLine = null;
   state.selectedStop = null;
 
@@ -578,11 +586,12 @@ function applyRaw(raw, source) {
   if (pendingStopKey) {
     const st = state.stopByKey.get(pendingStopKey);
     if (st) {
+      state.selStack = [{ kind: 'stop', key: st.key }];
       state.selectedStop = st.key;
       state.tab = 'stops';
     }
     pendingStopKey = null;
-    mapView.setSelection({ lineKey: null, stopKey: state.selectedStop });
+    mapView.setSelection({ lineKeys: selLines(), stopKeys: selStops() });
   }
   renderAll();
 }
@@ -612,6 +621,8 @@ function clearSceneState() {
   state.source = null;
   state.lineByKey = new Map();
   state.stopByKey = new Map();
+  state.alongStopByKey = new Map();
+  state.selStack = [];
   state.selectedLine = null;
   state.selectedStop = null;
   state.tab = 'lines';
@@ -652,12 +663,14 @@ function runQuery({ force = false } = {}) {
 
 /** 用已缓存的城市数据，在当前中心点/半径上本地生成结果 */
 function applyCityRecord(city, record, { animate = true } = {}) {
+  state.selStack = [];
   state.selectedLine = null;
   state.selectedStop = null;
   mapView.setScene(
     { lat: state.center.lat, lon: state.center.lon, radius: state.radius },
-    { animate },
+    { animate, keepZoom: state.keepZoomNextMove },
   );
+  state.keepZoomNextMove = false;
   applyRaw(record.res.data, {
     kind: 'city',
     label: city.label,
@@ -682,7 +695,8 @@ async function runCityScene(city, seq, force) {
   const { lat, lon } = state.center;
   const radius = state.radius;
   clearSceneState();
-  mapView.setScene({ lat, lon, radius });
+  mapView.setScene({ lat, lon, radius }, { keepZoom: state.keepZoomNextMove });
+  state.keepZoomNextMove = false;
   const loading = startLoading('city', city.id);
   renderAll();
 
@@ -738,9 +752,12 @@ async function runPointScene(seq, force) {
     const hit = await cacheGet(key, CACHE_TTL_MS);
     if (seq !== querySeq) return;
     if (hit?.res?.data) {
+      state.selStack = [];
+      state.selStack = [];
       state.selectedLine = null;
       state.selectedStop = null;
-      mapView.setScene({ lat, lon, radius });
+      mapView.setScene({ lat, lon, radius }, { keepZoom: state.keepZoomNextMove });
+      state.keepZoomNextMove = false;
       applyRaw(hit.res.data, {
         kind: 'cache',
         mirror: hit.res.mirror,
@@ -754,7 +771,8 @@ async function runPointScene(seq, force) {
   if (seq !== querySeq) return;
 
   clearSceneState();
-  mapView.setScene({ lat, lon, radius });
+  mapView.setScene({ lat, lon, radius }, { keepZoom: state.keepZoomNextMove });
+  state.keepZoomNextMove = false;
   const loading = startLoading('point');
   renderAll();
 
@@ -806,34 +824,116 @@ function scrollRowIntoView(selector) {
 
 const sel = (key) => (window.CSS?.escape ? CSS.escape(key) : String(key).replace(/"/g, '\\"'));
 
+/* ---------------- 多级选择栈 ----------------
+ *
+ * 层级规则：线路 → 这条线的站点 → 经过该站的线路 → 这条线的站点 → …
+ * 每一次选择都是「叠加」而不是替换；换掉某一层的选项时，它更深的选择会被清掉。
+ */
+
+const selLines = () => state.selStack.filter((s) => s.kind === 'line').map((s) => s.key);
+const selStops = () => state.selStack.filter((s) => s.kind === 'stop').map((s) => s.key);
+const selTop = () => state.selStack[state.selStack.length - 1] || null;
+
+function lastIndexOfKind(stack, kind) {
+  for (let i = stack.length - 1; i >= 0; i--) if (stack[i].kind === kind) return i;
+  return -1;
+}
+
+function syncSelFields() {
+  const lines = selLines();
+  const stops = selStops();
+  state.selectedLine = lines.length ? lines[lines.length - 1] : null;
+  state.selectedStop = stops.length ? stops[stops.length - 1] : null;
+}
+
+/** 选中之后统一处理：同步字段 → 通知地图 → 重绘 → 滚动到最新那行 */
+function afterSelect() {
+  syncSelFields();
+  mapView.setSelection({ lineKeys: selLines(), stopKeys: selStops() });
+  renderAll();
+  const top = selTop();
+  if (top?.kind === 'line') scrollRowIntoView(`[data-line="${sel(top.key)}"]`);
+  else if (top?.kind === 'stop') scrollRowIntoView(`[data-stop="${sel(top.key)}"]`);
+}
+
+/**
+ * 选中一条线路：
+ *   - 已经在栈里 → 相当于切回那一层，它更深的选择清掉
+ *   - 顶层是站点、且这条线经过该站 → 叠加到下一层
+ *   - 否则 → 替换最深的「线路」层，更深的清掉
+ */
 function selectLine(key) {
   if (!state.model || state.loading) return;
   pendingStopKey = null;
-  state.selectedLine = state.selectedLine === key ? null : key;
-  state.selectedStop = null;
+  const stack = state.selStack;
+
+  const existing = stack.findIndex((s) => s.kind === 'line' && s.key === key);
+  if (existing >= 0) {
+    state.selStack = stack.slice(0, existing + 1);
+    afterSelect();
+    return;
+  }
+
+  const top = selTop();
+  if (top?.kind === 'stop') {
+    const stop = state.stopByKey.get(top.key) || state.alongStopByKey.get(top.key);
+    if (stop?.lines?.includes(key)) {
+      state.selStack = [...stack, { kind: 'line', key }];
+      afterSelect();
+      return;
+    }
+  }
+
+  const idx = lastIndexOfKind(stack, 'line');
+  state.selStack = idx < 0 ? [{ kind: 'line', key }] : [...stack.slice(0, idx), { kind: 'line', key }];
   state.tab = 'lines';
-  mapView.setSelection({ lineKey: state.selectedLine, stopKey: null });
-  renderAll();
-  if (state.selectedLine) scrollRowIntoView(`[data-line="${sel(state.selectedLine)}"]`);
+  afterSelect();
 }
 
+/**
+ * 选中一个站点：
+ *   - 已经在栈里 → 切回那一层，更深的清掉
+ *   - 顶层是线路、且这个站在该线上 → 叠加到下一层
+ *   - 否则 → 替换最深的「站点」层，更深的清掉
+ */
 function selectStop(key) {
   if (!state.model || state.loading) return;
   pendingStopKey = null;
-  state.selectedStop = state.selectedStop === key ? null : key;
-  state.selectedLine = null;
-  if (state.selectedStop) state.tab = 'stops';
-  mapView.setSelection({ lineKey: null, stopKey: state.selectedStop });
-  renderAll();
-  if (state.selectedStop) scrollRowIntoView(`[data-stop="${sel(state.selectedStop)}"]`);
+  const stack = state.selStack;
+
+  const existing = stack.findIndex((s) => s.kind === 'stop' && s.key === key);
+  if (existing >= 0) {
+    state.selStack = stack.slice(0, existing + 1);
+    afterSelect();
+    return;
+  }
+
+  const top = selTop();
+  if (top?.kind === 'line') {
+    const line = state.lineByKey.get(top.key);
+    const onLine =
+      line?.stopKeySet?.has(key) ||
+      (line?.dirs || []).some((d) => (d.allStops || []).some((s) => s.key === key));
+    if (onLine) {
+      state.selStack = [...stack, { kind: 'stop', key }];
+      state.tab = 'stops';
+      afterSelect();
+      return;
+    }
+  }
+
+  const idx = lastIndexOfKind(stack, 'stop');
+  state.selStack = idx < 0 ? [{ kind: 'stop', key }] : [...stack.slice(0, idx), { kind: 'stop', key }];
+  state.tab = 'stops';
+  afterSelect();
 }
 
 function clearSelection() {
   pendingStopKey = null;
-  if (!state.selectedLine && !state.selectedStop) return;
-  state.selectedLine = null;
-  state.selectedStop = null;
-  mapView.setSelection({ lineKey: null, stopKey: null });
+  if (!state.selStack.length) return;
+  state.selStack = [];
+  syncSelFields();
+  mapView.setSelection({ lineKeys: [], stopKeys: [] });
   renderAll();
 }
 
@@ -855,6 +955,8 @@ function onAlongStopClick(st) {
   }
   state.center = { lat: st.lat, lon: st.lon };
   pendingStopKey = st.key;
+  // 连续选择时不要动缩放，只平移过去，避免画面抖动
+  state.keepZoomNextMove = true;
   toast(
     `正在按当前半径（${formatRadius(state.radius)}）搜索「${st.name || '该站'}」附近的线路…`,
   );
@@ -1301,8 +1403,11 @@ function renderLinesTab() {
   }
 
   const frag = document.createDocumentFragment();
+  const selLineKeys = new Set(selLines());
+  const topKey = selTop()?.kind === 'line' ? selTop().key : null;
   for (const line of model.lines) {
-    const selected = state.selectedLine === line.key;
+    const selected = selLineKeys.has(line.key);
+    const expanded = topKey === line.key;
     const c = displayColor(line);
     // 夜间面板是深色，线路号用提亮的字；白天面板是浅色，直接用压暗后的本色
     const badgeText = state.theme === 'day' ? c : lighten(c, 0.3);
@@ -1317,7 +1422,7 @@ function renderLinesTab() {
           {
             type: 'button',
             class: 'line-head',
-            'aria-expanded': selected ? 'true' : 'false',
+            'aria-expanded': expanded ? 'true' : 'false',
             onClick: () => selectLine(line.key),
           },
           h('span', { class: 'line-swatch', style: { background: c } }),
@@ -1341,7 +1446,7 @@ function renderLinesTab() {
           ),
           h('span', { class: 'line-count' }, `${line.displayStopKeys.length} 站`),
         ),
-        selected ? renderLineDetail(line) : null,
+        expanded ? renderLineDetail(line) : null,
       ),
     );
   }
@@ -1358,21 +1463,52 @@ function renderStopsTab() {
     });
   }
   const frag = document.createDocumentFragment();
-  if (state.selectedStop) {
-    const st = state.stopByKey.get(state.selectedStop);
-    if (st) {
-      frag.append(
+  const selStopKeys = new Set(selStops());
+  const pickedStops = selStops()
+    .map((k) => state.stopByKey.get(k) || state.alongStopByKey.get(k))
+    .filter(Boolean);
+  if (pickedStops.length) {
+    const last = pickedStops[pickedStops.length - 1];
+    // 该站服务的线路：点一条就叠加成下一层（线路 → 站 → 线路 → …）
+    const serving = (last.lines || []).map((k) => state.lineByKey.get(k)).filter(Boolean);
+    frag.append(
+      h(
+        'div',
+        { class: 'radar-banner' },
         h(
-          'div',
-          { class: 'radar-banner' },
-          h('span', {}, '站点辐射 · ', h('b', {}, st.name), ` · 经过 ${st.lines.length} 条线路`),
-          h('button', { class: 'link-btn', type: 'button', onClick: () => clearSelection() }, '清除'),
+          'span',
+          {},
+          pickedStops.length === 1
+            ? `站点辐射 · ${h('b', {}, last.name)} · 经过 ${serving.length} 条线路`
+            : `已选 ${pickedStops.length} 个站 · ${pickedStops.map((s) => s.name).join('、')}`,
         ),
-      );
-    }
+        serving.length
+          ? h(
+              'div',
+              { class: 'chips' },
+              serving.map((l) =>
+                h(
+                  'button',
+                  {
+                    class: 'stop-chip',
+                    type: 'button',
+                    title: `叠加这条线路：${l.title}`,
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      selectLine(l.key);
+                    },
+                  },
+                  l.badge,
+                ),
+              ),
+            )
+          : null,
+        h('button', { class: 'link-btn', type: 'button', onClick: () => clearSelection() }, '清除'),
+      ),
+    );
   }
   for (const st of model.stops) {
-    const selected = state.selectedStop === st.key;
+    const selected = selStopKeys.has(st.key);
     frag.append(
       h(
         'button',
@@ -1433,6 +1569,46 @@ function renderList() {
   els.list.replaceChildren(state.tab === 'stops' ? renderStopsTab() : renderLinesTab());
 }
 
+/* ---------------- 选择层级（面包屑） ---------------- */
+
+/**
+ * 顶部的选择链：线路 → 站 → 线路 → …
+ * 点某一层就切回那一层（它更深的选择会被清掉）。
+ */
+function renderSelChain() {
+  const box = els.selChain;
+  if (!box) return;
+  const stack = state.selStack;
+  if (!stack.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    ...stack.map((item, i) => {
+      const isLine = item.kind === 'line';
+      const line = isLine ? state.lineByKey.get(item.key) : null;
+      const stop = isLine ? null : state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
+      const label = isLine ? `线 ${line?.badge ?? ''}` : `站 ${stop?.name || '未命名'}`;
+      return h(
+        'button',
+        {
+          class: `chain-chip${isLine ? ' is-line' : ' is-stop'}`,
+          type: 'button',
+          title: i === stack.length - 1 ? '当前层级' : '切回这一层（更深的选择会被清掉）',
+          onClick: () => {
+            if (i === stack.length - 1) return;
+            state.selStack = stack.slice(0, i + 1);
+            afterSelect();
+          },
+        },
+        label,
+      );
+    }),
+  );
+}
+
 /* ---------------- 渲染：状态栏 / 页脚 ---------------- */
 
 function sourceText() {
@@ -1490,6 +1666,7 @@ function syncControls() {
 
 function renderAll() {
   renderNotice();
+  renderSelChain();
   renderStats();
   renderTabs();
   renderList();

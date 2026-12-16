@@ -682,6 +682,50 @@ a:focus-visible {
   border-radius: 9px;
 }
 
+/* ---- 选择层级（面包屑） ---- */
+.sel-chain {
+  margin: 0 16px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.chain-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 46%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(var(--tint), 0.05);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.chain-chip:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: rgba(var(--tint), 0.09);
+}
+
+.chain-chip.is-line {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.chain-chip:last-child {
+  box-shadow: 0 0 0 2px rgba(var(--tint), 0.06);
+}
+
 /* ---- 统计 ---- */
 .stats {
   display: grid;

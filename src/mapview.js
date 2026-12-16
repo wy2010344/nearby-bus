@@ -191,7 +191,7 @@ export function createMapView(container, handlers = {}) {
     scene: null,
     model: null,
     byKey: new Map(),
-    selection: { lineKey: null, stopKey: null },
+    selection: { lineKeys: new Set(), stopKeys: new Set() }, // 多级选择栈里的线路 / 站点
     pickMode: false,
     entries: [], // 每条线路的图层：{ key, srcId, casId, lnId }
     bakedZoom: NaN, // renderSegments 是按这个缩放级别烘焙的像素→米换算
@@ -601,7 +601,7 @@ export function createMapView(container, handlers = {}) {
       const src = map.getSource(e.srcId);
       if (line && src) src.setData({ type: 'FeatureCollection', features: lineFeatures(line) });
     }
-    if (state.selection.lineKey) applySelection();
+    if (state.selection.lineKeys.size) applySelection();
   }
 
   /* ---------------- 数据 → GeoJSON ---------------- */
@@ -667,78 +667,86 @@ export function createMapView(container, handlers = {}) {
 
   function applyEmphasis() {
     if (!map.getLayer?.('sel-casing')) return;
-    const { model, selection } = state;
-    const selLine = model && selection.lineKey ? model.lines.find((l) => l.key === selection.lineKey) : null;
-    const selStop = model && selection.stopKey ? model.stops.find((s) => s.key === selection.stopKey) : null;
-
-    let strong = null;
-    if (selLine) strong = new Set([selLine.key]);
-    else if (selStop) strong = new Set(selStop.lines);
-    if (strong && strong.size === 0) strong = null;
-
+    // 其它线路保持原样：不再压暗，选中的线路由 sel-line 图层加粗叠加在上面
     for (const e of state.entries) {
-      let lineOp = 0.95;
-      let casOp = 0.86;
-      if (strong) {
-        const on = strong.has(e.key);
-        if (selLine) {
-          // 选中的线路由 sel-line 图层画在真实位置，基础图层里让位
-          lineOp = on ? 0 : 0.07;
-          casOp = on ? 0 : 0;
-        } else {
-          lineOp = on ? 0.96 : 0.07;
-          casOp = on ? 0.86 : 0;
-        }
-      }
-      map.setPaintProperty(e.lnId, 'line-opacity', lineOp);
-      map.setPaintProperty(e.casId, 'line-opacity', casOp);
+      map.setPaintProperty(e.lnId, 'line-opacity', 0.95);
+      map.setPaintProperty(e.casId, 'line-opacity', 0.86);
     }
 
-    let keep = null;
-    if (selLine) keep = selLine.stopKeys;
-    else if (selStop) keep = [selStop.key];
-    const expr =
-      keep && keep.length
-        ? ['case', ['in', ['get', 'stopKey'], ['literal', keep]], 1, 0.32]
-        : 1;
+    // 选中线路上的站保持醒目，其余略微弱化（不隐藏）
+    const keep = new Set();
+    for (const key of state.selection.lineKeys) {
+      const line = state.byKey.get(key);
+      if (!line) continue;
+      for (const sk of line.stopKeys) keep.add(sk);
+    }
+    for (const key of state.selection.stopKeys) keep.add(key);
+    const expr = keep.size
+      ? ['case', ['in', ['get', 'stopKey'], ['literal', [...keep]]], 1, 0.45]
+      : 1;
     if (map.getLayer('stops-circle')) map.setPaintProperty('stops-circle', 'circle-opacity', expr);
   }
 
   function applySelection() {
     if (!map.getSource?.('route-sel')) return;
     const { model } = state;
-    const { lineKey, stopKey } = state.selection;
+    const lineKeys = [...state.selection.lineKeys];
+    const stopKeys = [...state.selection.stopKeys];
     if (!model) {
       pushStops();
       clearSelectionSources();
       applyEmphasis();
       return;
     }
-    const selLine = lineKey ? model.lines.find((l) => l.key === lineKey) : null;
-    const selStop = stopKey ? model.stops.find((s) => s.key === stopKey) : null;
+    const selLines = lineKeys.map((k) => model.lines.find((l) => l.key === k)).filter(Boolean);
 
+    // 选中的线路叠加画在一起（各走各的颜色）
     map.getSource('route-sel').setData({
       type: 'FeatureCollection',
-      features: selLine ? lineFeatures(selLine) : [],
+      features: selLines.flatMap((l) => lineFeatures(l)),
     });
-    map.getSource('stop-ring').setData({
-      type: 'FeatureCollection',
-      features: selStop ? [stopFeature(selStop)] : [],
-    });
-    const lineStopKeys = selLine ? new Set(selLine.stopKeys) : null;
-    const lineStops = lineStopKeys ? model.stops.filter((s) => lineStopKeys.has(s.key)) : [];
-    // 整条线路的停靠点都画出来（含半径外的），这样图上就能直接点站
+
+    // 选中线路上的停靠点：半径内的 + 沿途的（范围外的画得更小更淡）
     // 只画落在已绘制轨迹上的：驶入侧那一段本来就不画，画出来会变成脱离线路的孤点
-    const alongStops = selLine
-      ? selLine.dirs
-          .flatMap((d) => d.allStops || [])
-          .filter((s) => s.drawn !== false && !lineStopKeys.has(s.key))
-      : [];
+    const stopKeySet = new Set();
+    const alongStops = [];
+    for (const l of selLines) {
+      for (const k of l.stopKeys) stopKeySet.add(k);
+      for (const d of l.dirs) {
+        for (const st of d.allStops || []) {
+          if (st.drawn === false || stopKeySet.has(st.key)) continue;
+          stopKeySet.add(st.key);
+          alongStops.push(st);
+        }
+      }
+    }
+    const inRadiusStops = model.stops.filter((s) => stopKeySet.has(s.key));
     map.getSource('line-stops').setData({
       type: 'FeatureCollection',
-      features: [...lineStops.map(stopFeature), ...alongStops.map(alongStopFeature)],
+      features: [...inRadiusStops.map(stopFeature), ...alongStops.map(alongStopFeature)],
+    });
+
+    // 选中的站点画高亮圈（可能有多级）
+    const ringStops = stopKeys.map((k) => findStop(model, k)).filter(Boolean);
+    map.getSource('stop-ring').setData({
+      type: 'FeatureCollection',
+      features: ringStops.map((st) => stopFeature(st)),
     });
     applyEmphasis();
+  }
+
+  /** 在模型里找站点：先查半径内的，再查沿途站点（含半径外） */
+  function findStop(model, key) {
+    const inRadius = model.stops.find((s) => s.key === key);
+    if (inRadius) return inRadius;
+    for (const line of model.lines) {
+      for (const d of line.dirs) {
+        for (const st of d.allStops || []) {
+          if (st.key === key) return st;
+        }
+      }
+    }
+    return null;
   }
 
   /* ---------------- 命中检测（考虑微偏移，按屏幕像素距离找最近） ---------------- */
@@ -936,9 +944,19 @@ export function createMapView(container, handlers = {}) {
     return clampPadding({ left: 28, right: 28, top: 40, bottom });
   }
 
-  function fit(scene, animate = true) {
+  function fit(scene, animate = true, { keepZoom = false } = {}) {
     if (!scene) return;
     const { lat, lon, radius } = scene;
+    if (keepZoom) {
+      // 只平移、不动缩放：连续选择时画面不抖
+      map.easeTo({
+        center: [lon, lat],
+        zoom: map.getZoom(),
+        duration: animate ? 420 : 0,
+        essential: true,
+      });
+      return;
+    }
     const dLat = radius / 111320;
     const dLon = radius / (111320 * Math.max(0.2, Math.cos((lat * Math.PI) / 180)));
     map.fitBounds(
@@ -989,11 +1007,11 @@ export function createMapView(container, handlers = {}) {
     getTheme: () => state.theme,
 
     /** 切换查询中心/半径：更新圆与中心点，清掉旧线路并飞到新范围 */
-    setScene(scene, { animate = true } = {}) {
+    setScene(scene, { animate = true, keepZoom = false } = {}) {
       state.scene = { ...scene };
       state.model = null;
       state.byKey = new Map();
-      state.selection = { lineKey: null, stopKey: null };
+      state.selection = { lineKeys: new Set(), stopKeys: new Set() };
       state.bakedZoom = NaN;
       if (styleReady) {
         pushScene();
@@ -1002,14 +1020,14 @@ export function createMapView(container, handlers = {}) {
         clearSelectionSources();
         applyEmphasis();
       }
-      fit(scene, animate);
+      fit(scene, animate, { keepZoom });
     },
 
     /** 填充线路与站点（model 为 null 表示清空）；按当前缩放烘焙集束几何 */
     setModel(model, { fit: shouldFit = false, animate = true } = {}) {
       state.model = model;
       state.byKey = new Map(model ? model.lines.map((l) => [l.key, l]) : []);
-      state.selection = { lineKey: null, stopKey: null };
+      state.selection = { lineKeys: new Set(), stopKeys: new Set() };
       state.bakedZoom = NaN;
       if (model) {
         state.bakedZoom = map.getZoom();
@@ -1026,8 +1044,12 @@ export function createMapView(container, handlers = {}) {
       }
     },
 
+    /** 设置多级选择：lineKeys / stopKeys 可以是多个（叠加显示） */
     setSelection(sel) {
-      state.selection = { lineKey: sel?.lineKey ?? null, stopKey: sel?.stopKey ?? null };
+      state.selection = {
+        lineKeys: new Set(sel?.lineKeys || []),
+        stopKeys: new Set(sel?.stopKeys || []),
+      };
       if (styleReady) applySelection();
     },
 
