@@ -343,6 +343,8 @@ export function buildModel(raw, { lat, lon, radius }) {
     // 半径内的站点（按行驶顺序）：决定画哪一段轨迹
     const inRadiusPositioned = positioned.filter((p) => p.ms.inRadius);
     // 全程站点（含半径外的），带名字与坐标，供线路详情里列出沿途站
+    // drawn：是否落在「已绘制的驶出段」上（驶入侧那一段本来就不画，标出来免得画成孤点）
+    const firstHit = inRadiusPositioned.length ? inRadiusPositioned[0].hit : null;
     const allStops = positioned.map((p) => ({
       key: p.ms.key,
       name: p.ms.name,
@@ -352,6 +354,10 @@ export function buildModel(raw, { lat, lon, radius }) {
       inRadius: p.ms.inRadius,
       named: p.ms.named,
       pathDist: Math.round(p.hit.dist),
+      drawn: firstHit
+        ? p.hit.wi > firstHit.wi ||
+          (p.hit.wi === firstHit.wi && (p.hit.si > firstHit.si || (p.hit.si === firstHit.si && p.hit.t >= firstHit.t)))
+        : true,
     }));
     // 几何缺失（例如只标了站点成员没有 way）时没法截断，但仍保留站点引用
     if (!routeWays.length) {

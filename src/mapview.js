@@ -125,6 +125,9 @@ const C_SEL = ['interpolate', ['linear'], ['zoom'], 11, 5.2, 14, 7.2, 17, 10.2];
 
 const emptyFC = () => ({ type: 'FeatureCollection', features: [] });
 
+/** 沿途站点里「在当前范围之外」的标记（画得更小更淡） */
+const OUTSIDE = ['==', ['get', 'outside'], 1];
+
 function circleRing(lat, lon, radiusM, steps = 72) {
   const R = 6371008.8;
   const d = radiusM / R;
@@ -388,8 +391,10 @@ export function createMapView(container, handlers = {}) {
   map.on('moveend', maybeRebake);
 
   map.on('error', (e) => {
-    if (styleReady) return;
     const msg = String(e?.error?.message || '');
+    // 样式/表达式错误会被 MapLibre 静默忽略（图层根本没建），这里留个日志便于排查
+    if (/style|layer|paint|expression|source/i.test(msg)) console.warn('[map] style 错误：', msg);
+    if (styleReady) return;
     if (/style|fetch|AJAX|404|403|Failed/i.test(msg)) {
       clearTimeout(fallbackTimer);
       fallbackTimer = window.setTimeout(() => {
@@ -470,10 +475,22 @@ export function createMapView(container, handlers = {}) {
       type: 'circle',
       source: 'line-stops',
       paint: {
-        'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 4, 14, 5.4, 17, 7.4],
+        // 注意：一个表达式里只能用一处 zoom 插值，所以半径用「单插值 + case」写
+        'circle-radius': [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          11,
+          ['case', OUTSIDE, 2.6, 4],
+          14,
+          ['case', OUTSIDE, 3.6, 5.4],
+          17,
+          ['case', OUTSIDE, 5, 7.4],
+        ],
         'circle-color': '#ffffff',
-        'circle-stroke-color': '#0f172a',
-        'circle-stroke-width': 2,
+        'circle-opacity': ['case', OUTSIDE, 0.75, 1],
+        'circle-stroke-color': ['case', OUTSIDE, '#7c8aa3', '#0f172a'],
+        'circle-stroke-width': ['case', OUTSIDE, 1.4, 2],
       },
     });
     addLayer({
@@ -597,6 +614,15 @@ export function createMapView(container, handlers = {}) {
     };
   }
 
+  /** 沿途站点（含半径外）：outside=1 表示在当前范围之外，画得更小更淡 */
+  function alongStopFeature(st) {
+    return {
+      type: 'Feature',
+      properties: { stopKey: st.key, outside: st.inRadius ? 0 : 1 },
+      geometry: { type: 'Point', coordinates: [st.lon, st.lat] },
+    };
+  }
+
   function pushScene() {
     const src = map.getSource?.('area');
     if (!src) return;
@@ -701,9 +727,16 @@ export function createMapView(container, handlers = {}) {
     });
     const lineStopKeys = selLine ? new Set(selLine.stopKeys) : null;
     const lineStops = lineStopKeys ? model.stops.filter((s) => lineStopKeys.has(s.key)) : [];
+    // 整条线路的停靠点都画出来（含半径外的），这样图上就能直接点站
+    // 只画落在已绘制轨迹上的：驶入侧那一段本来就不画，画出来会变成脱离线路的孤点
+    const alongStops = selLine
+      ? selLine.dirs
+          .flatMap((d) => d.allStops || [])
+          .filter((s) => s.drawn !== false && !lineStopKeys.has(s.key))
+      : [];
     map.getSource('line-stops').setData({
       type: 'FeatureCollection',
-      features: lineStops.map(stopFeature),
+      features: [...lineStops.map(stopFeature), ...alongStops.map(alongStopFeature)],
     });
     applyEmphasis();
   }
@@ -922,6 +955,20 @@ export function createMapView(container, handlers = {}) {
     );
   }
 
+  /** 缩放到给定的一批点（用于「在地图上查看全程站点」） */
+  function fitPoints(points, { maxZoom = 16.5 } = {}) {
+    const pts = (points || []).filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat));
+    if (pts.length < 2) return;
+    const b = new maplibregl.LngLatBounds();
+    for (const p of pts) b.extend([p.lon, p.lat]);
+    map.fitBounds(b, {
+      padding: clampPadding({ left: 48, right: 48, top: 48, bottom: 48 }),
+      maxZoom,
+      duration: 650,
+      essential: true,
+    });
+  }
+
   /* ---------------- 对外 API ---------------- */
 
   /** 显示/隐藏底图 */
@@ -998,6 +1045,7 @@ export function createMapView(container, handlers = {}) {
     },
 
     fit,
+    fitPoints,
   };
 
   return api;

@@ -340,6 +340,7 @@ const state = {
   basemapVisible: true, // 底图是否显示（只画线网时可关掉，避免底图干扰）
   theme: 'night', // 当前生效的主题：白天 / 夜间
   themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
+  alongStopByKey: new Map(), // 沿途站点索引（含半径外的）：key → 站点信息
 };
 
 let querySeq = 0;
@@ -395,8 +396,16 @@ const mapView = createMapView(els.map, {
     if (state.selectedLine && isMobileSheet()) setSheetCollapsed(true, { persist: false });
   },
   onStopClick: (key) => {
-    selectStop(key);
-    if (state.selectedStop && isMobileSheet()) setSheetCollapsed(true, { persist: false });
+    // 半径内的站：直接选中；沿途站点（半径外）：跳过去按当前半径重搜
+    if (state.stopByKey.has(key)) {
+      selectStop(key);
+      if (state.selectedStop && isMobileSheet()) setSheetCollapsed(true, { persist: false });
+      return;
+    }
+    const along = state.alongStopByKey.get(key);
+    if (!along) return;
+    onAlongStopClick(along);
+    if (isMobileSheet()) setSheetCollapsed(true, { persist: false });
   },
   onBlankClick: () => clearSelection(),
   onHover: (hit) => handleHover(hit),
@@ -447,7 +456,8 @@ function handleHover(hit) {
   const id = `${hit.type}:${hit.key}`;
   if (!hoverInfo || hoverInfo.id !== id) {
     if (hit.type === 'stop') {
-      const stop = state.stopByKey.get(hit.key);
+      const inside = state.stopByKey.get(hit.key);
+      const stop = inside || state.alongStopByKey.get(hit.key);
       if (!stop) {
         hideTip();
         hoverInfo = null;
@@ -459,8 +469,14 @@ function handleHover(hit) {
         h(
           'div',
           { class: 'tip-main' },
-          h('b', {}, stop.name),
-          h('small', {}, `${stop.dist} m · 经过 ${stop.lines.length} 条线路`),
+          h('b', {}, stop.name || '未命名站点'),
+          h(
+            'small',
+            {},
+            inside
+              ? `${stop.dist} m · 经过 ${stop.lines.length} 条线路`
+              : `范围外 ${(stop.dist / 1000).toFixed(1)} km · 点一下跳过去按当前半径重搜`,
+          ),
         ),
       );
     } else {
@@ -525,6 +541,17 @@ function applyRaw(raw, source) {
   state.model = model;
   state.lineByKey = new Map(model.lines.map((l) => [l.key, l]));
   state.stopByKey = new Map(model.stops.map((s) => [s.key, s]));
+  // 沿途站点索引：包含半径外的站（地图上会画出来，可以点）
+  state.alongStopByKey = new Map();
+  for (const line of model.lines) {
+    for (const d of line.dirs) {
+      for (const st of d.allStops || []) {
+        if (!state.alongStopByKey.has(st.key)) {
+          state.alongStopByKey.set(st.key, { ...st, lineKey: line.key });
+        }
+      }
+    }
+  }
 
   // 同名的双向站台只算一个“站”用于列表展示与计数（地图上仍画全部站台）
   for (const line of model.lines) {
@@ -834,6 +861,20 @@ function onAlongStopClick(st) {
   runQuery();
 }
 
+/** 把地图缩放到这条线路已绘出的站点（含半径外的），方便在图上点选 */
+function fitLineStops(line) {
+  const pts = [];
+  for (const d of line.dirs) {
+    for (const st of d.allStops || []) {
+      if (st.drawn === false) continue;
+      pts.push(st);
+    }
+  }
+  if (!pts.length) return;
+  mapView.fitPoints(pts);
+  toast('地图已缩放到这条线路的站点，点小圆点可以跳过去重搜');
+}
+
 function setPickMode(on, { keepSheet = false } = {}) {
   const was = state.pickMode;
   state.pickMode = !!on;
@@ -1138,8 +1179,25 @@ function renderLineDetail(line) {
         {},
         h(
           'div',
-          { class: 'detail-label' },
-          `沿途站点 · 全程 ${dirGroups[0].allStops.length} 个（按行驶顺序）`,
+          { class: 'detail-head' },
+          h(
+            'div',
+            { class: 'detail-label' },
+            `沿途站点 · 全程 ${dirGroups[0].allStops.length} 个（按行驶顺序）`,
+          ),
+          h(
+            'button',
+            {
+              class: 'link-btn',
+              type: 'button',
+              title: '把地图缩放到这条线路的全部站点',
+              onClick: (e) => {
+                e.stopPropagation();
+                fitLineStops(line);
+              },
+            },
+            '地图上看全程',
+          ),
         ),
         ...dirGroups.map((d, gi) =>
           h(

@@ -906,6 +906,38 @@ a:focus-visible {
   margin-bottom: 4px;
 }
 
+/* 详情区的小标题行：左边说明，右边一个动作按钮 */
+.detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.detail-head .detail-label {
+  margin-bottom: 0;
+}
+
+.detail-head .link-btn {
+  flex: none;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 3px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.detail-head .link-btn:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: rgba(var(--tint), 0.05);
+}
+
 .detail-dirs {
   margin: 0;
   padding: 0;
