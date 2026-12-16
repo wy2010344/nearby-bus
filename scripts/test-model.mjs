@@ -12,6 +12,7 @@ import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '..
 import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
 import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.js';
 import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.js';
+import { areaKey, nextCandidates, placeSelection, deriveAnchors } from '../src/selection.js';
 import {
   isDayTime,
   resolveTheme,
@@ -555,6 +556,61 @@ const contrast = (a, b) => {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 };
 check(contrast(dayColor, '#e9e7e2') > 2.8, '白天主题下线路与浅色底图的对比度 > 2.8:1');
+
+// 选择层级纯函数 + 从「初始点 + 选择栈」推导地图区域
+const fakeLookup = {
+  getLine: (k) =>
+    ({
+      x: { stopKeys: ['m1', 'm2'], dirs: [{ allStops: [{ key: 'm1' }, { key: 'm2' }] }] },
+      y: { stopKeys: ['m3'], dirs: [{ allStops: [{ key: 'm3' }] }] },
+    })[k] || null,
+  getStop: (k) =>
+    ({
+      m1: { key: 'm1', lines: ['x'] },
+      m2: { key: 'm2', lines: ['x'] },
+      m3: { key: 'm3', lines: ['y'] },
+    })[k] || null,
+};
+const stopItem = (key, lat, lon) => ({ kind: 'stop', key, lat, lon });
+const lineItem = (key) => ({ kind: 'line', key });
+
+let stack = [];
+stack = placeSelection(stack, lineItem('x'), fakeLookup);
+check(stack.length === 1 && stack[0].key === 'x', '凭空栈选线路 → 第一级');
+stack = placeSelection(stack, stopItem('m1', 25.04, 102.72), fakeLookup);
+check(stack.length === 2 && stack[1].key === 'm1', '选线路上的站 → 第二级');
+let replaced = placeSelection(stack, stopItem('m2', 25.05, 102.73), fakeLookup);
+check(replaced.length === 2 && replaced[1].key === 'm2', '同层换另一个站 → 替换第二级而非叠加');
+let other = placeSelection(replaced, stopItem('m3', 25.06, 102.74), fakeLookup);
+check(other.length === 2 && other[1].key === 'm3' && other[0].key === 'x', '换另一条线的站 → 仍替换第二级，第一级保留');
+const deep = placeSelection(other, lineItem('y'), fakeLookup);
+check(deep.length === 3 && deep[2].key === 'y', '选服务该站的线路 → 进入第三级');
+const deeperStop = placeSelection(deep, stopItem('m1', 25.04, 102.72), fakeLookup);
+check(deeperStop.length === 2, '选更深层的站但命中上层候选 → 切回对应层并清更深');
+const trunc = deep.slice(0, 2);
+check(trunc.length === 2 && trunc[0].key === 'x' && trunc[1].key === 'm3', '切回某层就是截断更深层');
+
+// 初始点 + 选择栈 → 区域推导（无副作用）
+const origin = { lat: 25.0365, lon: 102.713, radius: 500 };
+const nearStop = stopItem('near', 25.038, 102.713);
+const farStop1 = stopItem('far1', 25.055, 102.713);
+const farStop2 = stopItem('far2', 25.075, 102.713);
+check(deriveAnchors(origin, [lineItem('x')]).length === 1, '只选线路：只有初始点一片区域');
+check(deriveAnchors(origin, [lineItem('x'), nearStop]).length === 1, '选中半径内的站点：不另开区域');
+let anchors = deriveAnchors(origin, [lineItem('x'), farStop1]);
+check(anchors.length === 2 && anchors[1].key === areaKey(farStop1, origin.radius), '选中范围外站点：多出以该站为圆心的一片');
+anchors = deriveAnchors(origin, [lineItem('x'), farStop1, lineItem('y'), farStop2]);
+check(anchors.length === 3 && anchors[2].stopKey === 'far2', '沿选择链继续跳到更远站点：三片区域都保留');
+const replacedStack = [lineItem('x'), stopItem('far3', 25.07, 102.73)];
+anchors = deriveAnchors(origin, replacedStack);
+check(
+  anchors.length === 2 && anchors[1].key === areaKey(replacedStack[1], origin.radius),
+  '第二级被替换后：旧站点对应的区域不再出现在推导结果里',
+);
+check(deriveAnchors(origin, [lineItem('x')]).length === 1, '清掉第二级：回到只剩初始点一片区域');
+const snapshot = JSON.stringify(anchors);
+deriveAnchors(origin, replacedStack);
+check(JSON.stringify(anchors) === snapshot && deriveAnchors(origin, replacedStack).length === 2, '推导是纯函数：重复调用结果稳定');
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

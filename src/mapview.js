@@ -192,7 +192,7 @@ export function createMapView(container, handlers = {}) {
   const state = {
     scene: null,
     model: null, // 最近一次查询的模型（面板列表用）
-    models: [], // 累积的所有区域模型：地图上同时画着，切换范围不会把之前的线路抹掉
+    models: [], // 当前显示的模型列表（由调用方根据初始点 + 选择栈推导，整体设置）
     byKey: new Map(),
     selection: { lineKeys: new Set(), stopKeys: new Set() }, // 多级选择栈里的线路 / 站点
     candidates: new Set(), // 下一层可选项（比如选中站点后服务该站的线路）
@@ -708,7 +708,7 @@ export function createMapView(container, handlers = {}) {
       applyEmphasis();
       return;
     }
-    // 选中的线路可能来自不同区域（累积了好几片），统一从合并索引里取
+    // 选中的线路可能来自不同区域（当前显示多片区域），统一从合并索引里取
     const selLines = lineKeys.map((k) => state.byKey.get(k)).filter(Boolean);
 
     // 选中的线路叠加画在一起（各走各的颜色）
@@ -1031,49 +1031,41 @@ export function createMapView(container, handlers = {}) {
     getModels: () => state.models,
     getLine: (key) => state.byKey.get(key),
 
-    /** 切换查询中心/半径：更新圆与中心点（线路图层不动，累积的都在）并飞到新范围 */
+    /** 切换查询中心/半径：更新圆与中心点并飞到新范围（显示哪些区域由 setModels 决定） */
     setScene(scene, { animate = true, keepZoom = false } = {}) {
       state.scene = { ...scene };
       if (styleReady) pushScene();
       fit(scene, animate, { keepZoom });
     },
 
-    /** 清掉所有区域的线路（换地方重新查时用） */
-    clearModels() {
-      state.models = [];
-      state.model = null;
-      state.byKey = new Map();
-      state.selection = { lineKeys: new Set(), stopKeys: new Set() };
-      state.bakedZoom = NaN;
-      if (styleReady) {
-        syncBundleLayers();
-        pushStops();
-        clearSelectionSources();
-        applyEmphasis();
-      }
-    },
-
     /**
-     * 追加一个区域的模型：地图上同时保留之前所有区域的线路。
-     * 跳到别的站点重新搜索时，旧区域的线路不会被抹掉。
+     * 声明式设置地图上显示的全部区域模型。
+     * 调用方每次都传入「根据初始点 + 选择栈推导出的完整列表」，
+     * 地图不保存自己的增删历史：列表变短时对应线路与站点自然从图上消失。
      */
-    addModel(model, { fit: shouldFit = false, animate = true } = {}) {
-      if (!model) return;
-      state.models.push(model);
-      state.model = model;
-      // 线路索引合并（同名线路以最新区域为准）
-      for (const l of model.lines) state.byKey.set(l.key, l);
-      state.bakedZoom = map.getZoom();
-      bundleModel(model, state.bakedZoom);
+    setModels(models) {
+      const next = (models || []).filter(Boolean);
+      if (next.length === state.models.length && next.every((m, i) => m === state.models[i])) return;
+      state.models = next;
+      state.model = next[next.length - 1] || null;
+      state.byKey = new Map();
+      for (const model of next) {
+        for (const line of model.lines) state.byKey.set(line.key, line);
+      }
+      const z = map.getZoom();
+      state.bakedZoom = z;
+      for (const model of next) bundleModel(model, z);
       if (styleReady) {
         syncBundleLayers();
         pushStops();
         applyEmphasis();
         applySelection();
       }
-      if (shouldFit) {
-        fit({ lat: model.center.lat, lon: model.center.lon, radius: model.radius }, animate);
-      }
+    },
+
+    /** 兼容旧调用：清空所有区域 */
+    clearModels() {
+      this.setModels([]);
     },
 
     /** 设置候选线路（下一层可选项）：只是加粗一点，其它线路照常显示 */

@@ -56,6 +56,26 @@ export function initPWA({ installTip } = {}) {
     installTip?.('已添加到桌面');
   });
 
+  // 本地开发（localhost / 127.0.0.1）不注册 Service Worker：
+  // 顺便把之前装上的旧 SW 与缓存清掉，避免开发时反复看到旧版 JS / CSS。
+  if (isLocalDevHost()) {
+    navigator.serviceWorker
+      ?.getRegistrations?.()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister().catch(() => false))))
+      .catch(() => {});
+    if (typeof caches !== 'undefined') {
+      caches
+        .keys()
+        .then((keys) =>
+          Promise.all(
+            keys.filter((k) => k.startsWith('nearby-bus-')).map((k) => caches.delete(k).catch(() => false)),
+          ),
+        )
+        .catch(() => {});
+    }
+    return;
+  }
+
   if (!('serviceWorker' in navigator)) return;
   if (!/^https?:$/.test(location.protocol)) return; // file:// 不支持 Service Worker
 
@@ -64,4 +84,10 @@ export function initPWA({ installTip } = {}) {
       /* 被禁用或环境不支持：静默降级 */
     });
   });
+}
+
+/** 本地开发主机：不启用 PWA 缓存 */
+function isLocalDevHost() {
+  const host = location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1' || host.endsWith('.localhost');
 }
