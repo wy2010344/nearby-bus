@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { buildModel, buildConflictGraph } from '../src/transit.js';
 import { assignColors, makeCandidates } from '../src/colors.js';
+import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const raw = JSON.parse(await readFile(resolve(root, 'data/demo-raw.json'), 'utf8'));
@@ -54,6 +55,77 @@ check(cand.length === model.lines.length, '候选色数量匹配');
 // stop 查找
 const stopOf = new Map(model.stops.map((s) => [s.key, s]));
 check(model.lines.every((l) => l.stopKeys.every((k) => stopOf.has(k))), '线路→站点引用有效');
+
+// 共线偏移：每条线都有 [x,y]，且与输入顺序无关；共路段的线路对大多被横向拉开
+assignOffsets(model.lines, center);
+check(
+  model.lines.every((l) => Array.isArray(l.offset) && l.offset.length === 2 && l.offset.every(Number.isFinite)),
+  '每条线路都有合法 offset',
+);
+check(
+  model.lines.every((l) => Math.hypot(l.offset[0], l.offset[1]) <= MAX_OFFSET_RADIUS + 1e-6),
+  'offset 不超过最大半径',
+);
+const shuffled = [...model.lines].reverse().map((l) => ({ ...l, offset: undefined }));
+assignOffsets(shuffled, center);
+check(
+  shuffled.every((l) => {
+    const o = model.lines.find((x) => x.key === l.key).offset;
+    return l.offset[0] === o[0] && l.offset[1] === o[1];
+  }),
+  'offset 与输入顺序无关',
+);
+{
+  const cosLat = Math.cos((center.lat * Math.PI) / 180);
+  const keyOf = (s) => {
+    const a = `${s[0][0]},${s[0][1]}`;
+    const b = `${s[s.length - 1][0]},${s[s.length - 1][1]}`;
+    return (a < b ? `${a}|${b}` : `${b}|${a}`) + `#${s.length}`;
+  };
+  const segs = new Map();
+  for (const l of model.lines) {
+    for (const s of l.segments) {
+      if (!segs.has(keyOf(s))) segs.set(keyOf(s), { keys: new Set(), seg: s });
+      segs.get(keyOf(s)).keys.add(l.key);
+    }
+  }
+  const pairs = new Map();
+  for (const { keys, seg } of segs.values()) {
+    if (keys.size < 2) continue;
+    let ux = (seg[seg.length - 1][0] - seg[0][0]) * cosLat;
+    let uy = -(seg[seg.length - 1][1] - seg[0][1]);
+    const len = Math.hypot(ux, uy) || 1;
+    ux /= len;
+    uy /= len;
+    const arr = [...keys];
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const k = arr[i] < arr[j] ? `${arr[i]}|${arr[j]}` : `${arr[j]}|${arr[i]}`;
+        if (!pairs.has(k)) pairs.set(k, { w: 0, sx: 0, sy: 0 });
+        const p = pairs.get(k);
+        p.w += len;
+        p.sx += ux * len; // 共享路段按长度加权的平均方向
+        p.sy += uy * len;
+      }
+    }
+  }
+  const lineOf = new Map(model.lines.map((l) => [l.key, l]));
+  let wellSep = 0;
+  for (const [k, p] of pairs) {
+    const [ka, kb] = k.split('|');
+    const a = lineOf.get(ka).offset;
+    const b = lineOf.get(kb).offset;
+    const dl = Math.hypot(p.sx, p.sy) || 1;
+    const nx = -p.sy / dl;
+    const ny = p.sx / dl;
+    const sep = Math.abs((a[0] - b[0]) * nx + (a[1] - b[1]) * ny);
+    if (sep >= 2.5) wellSep++;
+  }
+  const ratio = pairs.size ? wellSep / pairs.size : 1;
+  console.log(`共线段线路对 ${pairs.size}，横向拉开 ≥2.5px 的占 ${(ratio * 100).toFixed(1)}%`);
+  check(ratio >= 0.85, '共线段线路对大多被横向错开');
+}
+check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位置足够多样');
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

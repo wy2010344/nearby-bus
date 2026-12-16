@@ -7,6 +7,7 @@
 import { queryOverpass } from './overpass.js';
 import { buildModel, buildConflictGraph } from './transit.js';
 import { assignColors } from './colors.js';
+import { assignOffsets } from './offsets.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { createMapView } from './mapview.js';
 
@@ -140,14 +141,14 @@ const mapView = createMapView(els.map, {
   onLineClick: (key) => selectLine(key),
   onStopClick: (key) => selectStop(key),
   onBlankClick: () => clearSelection(),
+  onHover: (hit) => handleHover(hit),
   onPick: ({ lat, lon }) => {
     setPickMode(false);
     state.center = { lat, lon };
     runLiveQuery();
   },
 });
-const map = mapView.getMap();
-// 调试句柄：控制台可用 __nearbyBus.map / __nearbyBus.state 检查状态
+// 调试句柄：控制台可用 __nearbyBus.mapView / __nearbyBus.state 检查状态
 window.__nearbyBus = { mapView, get state() { return state; } };
 
 function hideTip() {
@@ -169,55 +170,58 @@ function placeTip(e) {
   els.tip.style.top = `${Math.max(8, y)}px`;
 }
 
-const tipLine = (oe) => {
-  if (state.pickMode || state.loading) return;
-  const key = oe.features?.[0]?.properties?.lineKey;
-  const line = key ? state.lineByKey.get(key) : null;
-  if (!line) return;
-  map.getCanvas().style.cursor = 'pointer';
-  const sub = `${lineSubtitle(line)}${line.displayStopKeys.length ? ` · 半径内 ${line.displayStopKeys.length} 站` : ''}`;
-  els.tip.className = 'tip';
-  els.tip.replaceChildren(
-    h('span', { class: 'tip-dot', style: { background: line.color } }),
-    h('div', { class: 'tip-main' }, h('b', {}, line.title), h('small', {}, sub)),
-  );
-  placeTip(oe);
-};
+let hoverInfo = null; // { id, type, key }
 
-const tipStop = (oe) => {
-  if (state.pickMode || state.loading) return;
-  const key = oe.features?.[0]?.properties?.stopKey;
-  const stop = key ? state.stopByKey.get(key) : null;
-  if (!stop) return;
-  map.getCanvas().style.cursor = 'pointer';
-  els.tip.className = 'tip stop-tip';
-  els.tip.replaceChildren(
-    h('span', { class: 'tip-dot' }),
-    h('div', { class: 'tip-main' }, h('b', {}, stop.name), h('small', {}, `${stop.dist} m · 经过 ${stop.lines.length} 条线路`)),
-  );
-  placeTip(oe);
-};
+function handleHover(hit) {
+  if (!hit || state.pickMode || state.loading) {
+    if (hoverInfo) {
+      hoverInfo = null;
+      hideTip();
+    }
+    return;
+  }
+  const id = `${hit.type}:${hit.key}`;
+  if (!hoverInfo || hoverInfo.id !== id) {
+    if (hit.type === 'stop') {
+      const stop = state.stopByKey.get(hit.key);
+      if (!stop) {
+        hideTip();
+        hoverInfo = null;
+        return;
+      }
+      els.tip.className = 'tip stop-tip';
+      els.tip.replaceChildren(
+        h('span', { class: 'tip-dot' }),
+        h(
+          'div',
+          { class: 'tip-main' },
+          h('b', {}, stop.name),
+          h('small', {}, `${stop.dist} m · 经过 ${stop.lines.length} 条线路`),
+        ),
+      );
+    } else {
+      const line = state.lineByKey.get(hit.key);
+      if (!line) {
+        hideTip();
+        hoverInfo = null;
+        return;
+      }
+      const sub = `${lineSubtitle(line)}${line.displayStopKeys.length ? ` · 半径内 ${line.displayStopKeys.length} 站` : ''}`;
+      els.tip.className = 'tip';
+      els.tip.replaceChildren(
+        h('span', { class: 'tip-dot', style: { background: line.color } }),
+        h('div', { class: 'tip-main' }, h('b', {}, line.title), h('small', {}, sub)),
+      );
+    }
+    hoverInfo = { id, type: hit.type, key: hit.key };
+  }
+  placeTip({ point: hit.point });
+}
 
-map.on('mousemove', 'routes-line', tipLine);
-map.on('mousemove', 'sel-line', tipLine);
-map.on('mouseleave', 'routes-line', () => {
-  if (!state.pickMode) map.getCanvas().style.cursor = '';
+function resetHover() {
+  hoverInfo = null;
   hideTip();
-});
-map.on('mouseleave', 'sel-line', () => {
-  if (!state.pickMode) map.getCanvas().style.cursor = '';
-  hideTip();
-});
-map.on('mousemove', 'stops-circle', tipStop);
-map.on('mousemove', 'line-stops', tipStop);
-map.on('mouseleave', 'stops-circle', () => {
-  if (!state.pickMode) map.getCanvas().style.cursor = '';
-  hideTip();
-});
-map.on('mouseleave', 'line-stops', () => {
-  if (!state.pickMode) map.getCanvas().style.cursor = '';
-  hideTip();
-});
+}
 
 /* ---------------- 数据加载 ---------------- */
 
@@ -270,6 +274,8 @@ function applyRaw(raw, source) {
     }
     line.displayStopKeys = keys;
   }
+  assignOffsets(model.lines, state.center);
+  resetHover();
   state.source = source;
   state.error = null;
   state.hint = '';

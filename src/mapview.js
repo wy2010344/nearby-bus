@@ -1,6 +1,10 @@
 /**
- * MapLibre 地图视图：底图 + 半径圆 + 线路 + 站点 + 选中高亮。
- * 只负责“画”和把地图上的点击/悬停回调出去，不关心数据从哪来。
+ * MapLibre 地图视图：底图 + 半径圆 + 线路（每条线独立图层、可微偏移）+ 站点 + 选中高亮。
+ *
+ * 为什么每条线路一个图层：同一路段常有多条公交线完全重叠，如果画在同一个图层里，
+ * 只能看到最上层那一条的颜色。这里给每条线一个 GeoJSON 源 + 两个图层（白描边 + 彩色线），
+ * 用 line-translate 让共路段的线路在屏幕上错开几像素，彩色带状并排显示。
+ * 同时，命中检测不再依赖图层委托，而是自己做（按像素距离找最近的那条“错开后的线”）。
  */
 import * as maplibregl from '../vendor/maplibre-gl.mjs';
 
@@ -57,12 +61,12 @@ const RASTER_FALLBACKS = [
 
 const LINE_LAYOUT = { 'line-cap': 'round', 'line-join': 'round' };
 
-const WIDTH_ALL = ['interpolate', ['linear'], ['zoom'], 11, 1.5, 14, 2.3, 17, 3.6];
-const WIDTH_DIM = ['interpolate', ['linear'], ['zoom'], 11, 1.0, 14, 1.4, 17, 2.0];
-const CASING_ALL = ['interpolate', ['linear'], ['zoom'], 11, 3.6, 14, 5.2, 17, 7.8];
-const CASING_DIM = ['interpolate', ['linear'], ['zoom'], 11, 1.8, 14, 2.4, 17, 3.2];
-const WIDTH_SEL = ['interpolate', ['linear'], ['zoom'], 11, 2.8, 14, 4.6, 17, 7.0];
-const CASING_SEL = ['interpolate', ['linear'], ['zoom'], 11, 5.2, 14, 7.4, 17, 10.6];
+// 并排的线路：细一点，留出白色描边
+const W_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 1.2, 14, 1.8, 17, 2.8];
+const C_BUNDLE = ['interpolate', ['linear'], ['zoom'], 11, 2.6, 14, 3.4, 17, 4.8];
+// 选中的线路：回到真实位置并加粗
+const W_SEL = ['interpolate', ['linear'], ['zoom'], 11, 2.8, 14, 4.4, 17, 6.6];
+const C_SEL = ['interpolate', ['linear'], ['zoom'], 11, 5.2, 14, 7.2, 17, 10.2];
 
 const emptyFC = () => ({ type: 'FeatureCollection', features: [] });
 
@@ -104,7 +108,12 @@ function clampPadding(pad) {
     top *= k;
     bottom *= k;
   }
-  return { left: Math.round(left), right: Math.round(right), top: Math.round(top), bottom: Math.round(bottom) };
+  return {
+    left: Math.round(left),
+    right: Math.round(right),
+    top: Math.round(top),
+    bottom: Math.round(bottom),
+  };
 }
 
 /**
@@ -114,14 +123,17 @@ function clampPadding(pad) {
  *   onStopClick?: (stopKey: string) => void,
  *   onBlankClick?: () => void,
  *   onPick?: (p: {lat: number, lon: number}) => void,
+ *   onHover?: (hit: null | {type: 'line'|'stop', key: string, point: {x: number, y: number}}) => void,
  * }} handlers
  */
 export function createMapView(container, handlers = {}) {
   const state = {
     scene: null,
     model: null,
+    byKey: new Map(),
     selection: { lineKey: null, stopKey: null },
     pickMode: false,
+    entries: [], // 每条线路的图层：{ key, srcId, casId, lnId, offset }
   };
   let styleReady = false;
   let fallbackIndex = 0;
@@ -166,8 +178,9 @@ export function createMapView(container, handlers = {}) {
     styleReady = true;
     clearTimeout(fallbackTimer);
     ensureOverlay();
+    syncBundleLayers();
     pushScene();
-    pushModel();
+    pushStops();
     applySelection();
   });
 
@@ -186,7 +199,7 @@ export function createMapView(container, handlers = {}) {
     if (!styleReady) tryFallback();
   }, 9000);
 
-  /* ---------------- 图层 ---------------- */
+  /* ---------------- 固定图层（半径 / 选中线 / 站点 / 中心点） ---------------- */
 
   function ensureOverlay() {
     if (typeof map.getSource !== 'function') return;
@@ -194,7 +207,6 @@ export function createMapView(container, handlers = {}) {
       if (!map.getSource(id)) map.addSource(id, def);
     };
     addSource('area', { type: 'geojson', data: emptyFC() });
-    addSource('routes', { type: 'geojson', data: emptyFC() });
     addSource('route-sel', { type: 'geojson', data: emptyFC() });
     addSource('stops', { type: 'geojson', data: emptyFC() });
     addSource('line-stops', { type: 'geojson', data: emptyFC() });
@@ -222,23 +234,20 @@ export function createMapView(container, handlers = {}) {
         'line-dasharray': [2.5, 2.5],
       },
     });
+    // 并排线路（按需增删）插在 sel-casing 之前
     addLayer({
-      id: 'routes-casing',
+      id: 'sel-casing',
       type: 'line',
-      source: 'routes',
+      source: 'route-sel',
       layout: LINE_LAYOUT,
-      paint: { 'line-color': '#ffffff', 'line-opacity': 0.88, 'line-width': CASING_ALL },
+      paint: { 'line-color': '#ffffff', 'line-opacity': 0.96, 'line-width': C_SEL },
     });
     addLayer({
-      id: 'routes-line',
+      id: 'sel-line',
       type: 'line',
-      source: 'routes',
+      source: 'route-sel',
       layout: LINE_LAYOUT,
-      paint: {
-        'line-color': ['get', 'color'],
-        'line-opacity': 0.94,
-        'line-width': WIDTH_ALL,
-      },
+      paint: { 'line-color': ['get', 'color'], 'line-opacity': 1, 'line-width': W_SEL },
     });
     addLayer({
       id: 'stops-circle',
@@ -252,20 +261,6 @@ export function createMapView(container, handlers = {}) {
         'circle-opacity': 1,
         'circle-stroke-opacity': 1,
       },
-    });
-    addLayer({
-      id: 'sel-casing',
-      type: 'line',
-      source: 'route-sel',
-      layout: LINE_LAYOUT,
-      paint: { 'line-color': '#ffffff', 'line-opacity': 0.96, 'line-width': CASING_SEL },
-    });
-    addLayer({
-      id: 'sel-line',
-      type: 'line',
-      source: 'route-sel',
-      layout: LINE_LAYOUT,
-      paint: { 'line-color': ['get', 'color'], 'line-opacity': 1, 'line-width': WIDTH_SEL },
     });
     addLayer({
       id: 'line-stops',
@@ -310,19 +305,76 @@ export function createMapView(container, handlers = {}) {
     });
   }
 
-  /* ---------------- 数据 → GeoJSON ---------------- */
+  /* ---------------- 每条线路一个源 + 图层 ---------------- */
 
   function lineFeatures(line) {
-    const out = [];
-    for (const seg of line.segments) {
-      out.push({
-        type: 'Feature',
-        properties: { lineKey: line.key, color: line.color },
-        geometry: { type: 'LineString', coordinates: seg },
-      });
-    }
-    return out;
+    return line.segments.map((seg) => ({
+      type: 'Feature',
+      properties: { lineKey: line.key, color: line.color },
+      geometry: { type: 'LineString', coordinates: seg },
+    }));
   }
+
+  function removeBundleLayers() {
+    for (const e of state.entries) {
+      if (map.getLayer(e.lnId)) map.removeLayer(e.lnId);
+      if (map.getLayer(e.casId)) map.removeLayer(e.casId);
+      if (map.getSource(e.srcId)) map.removeSource(e.srcId);
+    }
+    state.entries = [];
+  }
+
+  function syncBundleLayers() {
+    removeBundleLayers();
+    const model = state.model;
+    if (!model || !map.getLayer?.('sel-casing')) return;
+    model.lines.forEach((line, i) => {
+      if (!line.segments.length) return;
+      const srcId = `nb-ln-src-${i}`;
+      const casId = `nb-ln-cas-${i}`;
+      const lnId = `nb-ln-${i}`;
+      const off = Array.isArray(line.offset) ? line.offset : [0, 0];
+      map.addSource(srcId, {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: lineFeatures(line) },
+      });
+      map.addLayer(
+        {
+          id: casId,
+          type: 'line',
+          source: srcId,
+          layout: LINE_LAYOUT,
+          paint: {
+            'line-color': '#ffffff',
+            'line-opacity': 0.86,
+            'line-width': C_BUNDLE,
+            'line-translate': off,
+            'line-translate-anchor': 'viewport',
+          },
+        },
+        'sel-casing',
+      );
+      map.addLayer(
+        {
+          id: lnId,
+          type: 'line',
+          source: srcId,
+          layout: LINE_LAYOUT,
+          paint: {
+            'line-color': line.color,
+            'line-opacity': 0.95,
+            'line-width': W_BUNDLE,
+            'line-translate': off,
+            'line-translate-anchor': 'viewport',
+          },
+        },
+        'sel-casing',
+      );
+      state.entries.push({ key: line.key, srcId, casId, lnId, offset: off });
+    });
+  }
+
+  /* ---------------- 数据 → GeoJSON ---------------- */
 
   function stopFeature(stop) {
     return {
@@ -359,30 +411,58 @@ export function createMapView(container, handlers = {}) {
     });
   }
 
-  function resetLinePaints() {
-    if (!map.getLayer('routes-line')) return;
-    map.setPaintProperty('routes-line', 'line-opacity', 0.94);
-    map.setPaintProperty('routes-line', 'line-width', WIDTH_ALL);
-    map.setPaintProperty('routes-casing', 'line-opacity', 0.88);
-    map.setPaintProperty('routes-casing', 'line-width', CASING_ALL);
-    map.setPaintProperty('stops-circle', 'circle-opacity', 1);
+  function pushStops() {
+    const src = map.getSource?.('stops');
+    if (!src) return;
+    src.setData({
+      type: 'FeatureCollection',
+      features: state.model ? state.model.stops.map(stopFeature) : [],
+    });
   }
 
-  function pushModel() {
-    const routesSrc = map.getSource?.('routes');
-    if (!routesSrc) return;
-    const model = state.model;
-    const features = [];
-    if (model) for (const line of model.lines) features.push(...lineFeatures(line));
-    routesSrc.setData({ type: 'FeatureCollection', features });
-    map.getSource('stops').setData({
-      type: 'FeatureCollection',
-      features: model ? model.stops.map(stopFeature) : [],
-    });
-    map.getSource('route-sel').setData(emptyFC());
-    map.getSource('line-stops').setData(emptyFC());
-    map.getSource('stop-ring').setData(emptyFC());
-    resetLinePaints();
+  function clearSelectionSources() {
+    map.getSource?.('route-sel')?.setData(emptyFC());
+    map.getSource?.('line-stops')?.setData(emptyFC());
+    map.getSource?.('stop-ring')?.setData(emptyFC());
+  }
+
+  function applyEmphasis() {
+    if (!map.getLayer?.('sel-casing')) return;
+    const { model, selection } = state;
+    const selLine = model && selection.lineKey ? model.lines.find((l) => l.key === selection.lineKey) : null;
+    const selStop = model && selection.stopKey ? model.stops.find((s) => s.key === selection.stopKey) : null;
+
+    let strong = null;
+    if (selLine) strong = new Set([selLine.key]);
+    else if (selStop) strong = new Set(selStop.lines);
+    if (strong && strong.size === 0) strong = null;
+
+    for (const e of state.entries) {
+      let lineOp = 0.95;
+      let casOp = 0.86;
+      if (strong) {
+        const on = strong.has(e.key);
+        if (selLine) {
+          // 选中的线路由 sel-line 图层画在真实位置，基础图层里让位
+          lineOp = on ? 0 : 0.07;
+          casOp = on ? 0 : 0;
+        } else {
+          lineOp = on ? 0.96 : 0.07;
+          casOp = on ? 0.86 : 0;
+        }
+      }
+      map.setPaintProperty(e.lnId, 'line-opacity', lineOp);
+      map.setPaintProperty(e.casId, 'line-opacity', casOp);
+    }
+
+    let keep = null;
+    if (selLine) keep = selLine.stopKeys;
+    else if (selStop) keep = [selStop.key];
+    const expr =
+      keep && keep.length
+        ? ['case', ['in', ['get', 'stopKey'], ['literal', keep]], 1, 0.32]
+        : 1;
+    if (map.getLayer('stops-circle')) map.setPaintProperty('stops-circle', 'circle-opacity', expr);
   }
 
   function applySelection() {
@@ -390,7 +470,9 @@ export function createMapView(container, handlers = {}) {
     const { model } = state;
     const { lineKey, stopKey } = state.selection;
     if (!model) {
-      pushModel();
+      pushStops();
+      clearSelectionSources();
+      applyEmphasis();
       return;
     }
     const selLine = lineKey ? model.lines.find((l) => l.key === lineKey) : null;
@@ -410,46 +492,193 @@ export function createMapView(container, handlers = {}) {
       type: 'FeatureCollection',
       features: lineStops.map(stopFeature),
     });
+    applyEmphasis();
+  }
 
-    let strongKeys = null;
-    let exclusive = false;
-    if (selLine) {
-      strongKeys = [selLine.key];
-      exclusive = true;
-    } else if (selStop) {
-      strongKeys = selStop.lines;
+  /* ---------------- 命中检测（考虑微偏移，按屏幕像素距离找最近） ---------------- */
+
+  function nearestStopHit(point) {
+    const layers = ['line-stops', 'stop-ring', 'stops-circle'].filter((id) => map.getLayer(id));
+    if (!layers.length) return null;
+    const pad = 6;
+    const feats = map.queryRenderedFeatures(
+      [
+        [point.x - pad, point.y - pad],
+        [point.x + pad, point.y + pad],
+      ],
+      { layers },
+    );
+    for (const f of feats) {
+      const k = f.properties?.stopKey;
+      if (k) return k;
     }
-    if (!strongKeys || strongKeys.length === 0) {
-      resetLinePaints();
+    return null;
+  }
+
+  const bboxCache = new WeakMap();
+  function lineBoxes(line) {
+    let boxes = bboxCache.get(line);
+    if (!boxes) {
+      boxes = line.segments.map((seg) => {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const p of seg) {
+          if (p[0] < minX) minX = p[0];
+          if (p[0] > maxX) maxX = p[0];
+          if (p[1] < minY) minY = p[1];
+          if (p[1] > maxY) maxY = p[1];
+        }
+        return [minX, minY, maxX, maxY];
+      });
+      bboxCache.set(line, boxes);
+    }
+    return boxes;
+  }
+
+  function distToEntry(point, entry) {
+    const line = state.byKey.get(entry.key);
+    if (!line) return Infinity;
+    const off = entry.key === state.selection.lineKey ? [0, 0] : entry.offset;
+    const ox = off[0] || 0;
+    const oy = off[1] || 0;
+    const px = point.x;
+    const py = point.y;
+    // 粗筛：把光标按偏移反推回经纬度，只对附近容差内的路段做逐点投影
+    const ll = map.unproject([px - ox, py - oy]);
+    const tolDeg = ((24 / (512 * 2 ** map.getZoom())) * 360) * 2;
+    const boxes = lineBoxes(line);
+    let best = Infinity;
+    for (let s = 0; s < line.segments.length; s++) {
+      const b = boxes[s];
+      if (
+        ll.lng < b[0] - tolDeg ||
+        ll.lng > b[2] + tolDeg ||
+        ll.lat < b[1] - tolDeg ||
+        ll.lat > b[3] + tolDeg
+      ) {
+        continue;
+      }
+      const seg = line.segments[s];
+      let prevX = 0;
+      let prevY = 0;
+      let hasPrev = false;
+      for (let i = 0; i < seg.length; i++) {
+        const p = map.project(seg[i]);
+        const x = p.x + ox;
+        const y = p.y + oy;
+        if (hasPrev) {
+          const dx = x - prevX;
+          const dy = y - prevY;
+          const len2 = dx * dx + dy * dy;
+          let t = len2 > 0 ? ((px - prevX) * dx + (py - prevY) * dy) / len2 : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const d = Math.hypot(px - (prevX + t * dx), py - (prevY + t * dy));
+          if (d < best) best = d;
+        }
+        prevX = x;
+        prevY = y;
+        hasPrev = true;
+      }
+    }
+    return best;
+  }
+
+  function nearestLineHit(point) {
+    if (!state.entries.length) return null;
+    const layers = ['sel-line', ...state.entries.map((e) => e.lnId)].filter((id) =>
+      map.getLayer(id),
+    );
+    if (!layers.length) return null;
+    const r = 9;
+    const feats = map.queryRenderedFeatures(
+      [
+        [point.x - r, point.y - r],
+        [point.x + r, point.y + r],
+      ],
+      { layers },
+    );
+    if (!feats.length) return null;
+    const keys = new Set();
+    for (const f of feats) {
+      const k = f.properties?.lineKey;
+      if (k) keys.add(k);
+    }
+    let bestKey = null;
+    let bestD = Infinity;
+    for (const e of state.entries) {
+      if (!keys.has(e.key)) continue;
+      const d = distToEntry(point, e);
+      if (d < bestD) {
+        bestD = d;
+        bestKey = e.key;
+      }
+    }
+    return bestD <= 7 ? bestKey : null;
+  }
+
+  function hitAt(point) {
+    const stopKey = nearestStopHit(point);
+    if (stopKey) return { type: 'stop', key: stopKey };
+    const lineKey = nearestLineHit(point);
+    if (lineKey) return { type: 'line', key: lineKey };
+    return null;
+  }
+
+  /* ---------------- 事件 ---------------- */
+
+  let lastHoverId = '';
+  let hovering = false;
+
+  function emitHover(point) {
+    if (state.pickMode) return;
+    const hit = hitAt(point);
+    const id = hit ? `${hit.type}:${hit.key}` : '';
+    if (!hit) {
+      if (hovering) {
+        hovering = false;
+        lastHoverId = '';
+        map.getCanvas().style.cursor = '';
+        handlers.onHover?.(null);
+      }
       return;
     }
-
-    const inStrong = ['in', ['get', 'lineKey'], ['literal', strongKeys]];
-    const lineOpacity = exclusive
-      ? ['case', ['==', ['get', 'lineKey'], selLine.key], 0, inStrong, 0.95, 0.07]
-      : ['case', inStrong, 0.95, 0.07];
-    const casingOpacity = exclusive
-      ? ['case', ['==', ['get', 'lineKey'], selLine.key], 0, inStrong, 0.9, 0]
-      : ['case', inStrong, 0.9, 0];
-
-    map.setPaintProperty('routes-line', 'line-opacity', lineOpacity);
-    map.setPaintProperty('routes-line', 'line-width', ['case', inStrong, WIDTH_ALL, WIDTH_DIM]);
-    map.setPaintProperty('routes-casing', 'line-opacity', casingOpacity);
-    map.setPaintProperty('routes-casing', 'line-width', ['case', inStrong, CASING_ALL, CASING_DIM]);
-
-    const keepStopKeys = selLine
-      ? lineStops.map((s) => s.key)
-      : selStop
-        ? [selStop.key]
-        : [];
-    map.setPaintProperty(
-      'stops-circle',
-      'circle-opacity',
-      keepStopKeys.length
-        ? ['case', ['in', ['get', 'stopKey'], ['literal', keepStopKeys]], 1, 0.32]
-        : 1,
-    );
+    hovering = true;
+    lastHoverId = id;
+    map.getCanvas().style.cursor = 'pointer';
+    handlers.onHover?.({ ...hit, point: { x: point.x, y: point.y } });
   }
+
+  function clearHover() {
+    if (!hovering) return;
+    hovering = false;
+    lastHoverId = '';
+    if (!state.pickMode) map.getCanvas().style.cursor = '';
+    handlers.onHover?.(null);
+  }
+
+  map.on('mousemove', (e) => {
+    if (state.pickMode) return;
+    if (e.originalEvent?.buttons) {
+      clearHover();
+      return;
+    }
+    emitHover(e.point);
+  });
+  map.on('mouseout', () => clearHover());
+  map.getCanvas().addEventListener('mouseleave', clearHover);
+
+  map.on('click', (e) => {
+    if (state.pickMode) {
+      handlers.onPick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
+      return;
+    }
+    const hit = hitAt(e.point);
+    if (hit?.type === 'stop') handlers.onStopClick?.(hit.key);
+    else if (hit?.type === 'line') handlers.onLineClick?.(hit.key);
+    else handlers.onBlankClick?.();
+  });
 
   /* ---------------- 视角 ---------------- */
 
@@ -457,12 +686,7 @@ export function createMapView(container, handlers = {}) {
     const wide = window.innerWidth > 860;
     const rect = document.getElementById('panel')?.getBoundingClientRect();
     if (wide && rect && rect.width > 0) {
-      return clampPadding({
-        left: rect.right + 28,
-        right: 56,
-        top: 44,
-        bottom: 44,
-      });
+      return clampPadding({ left: rect.right + 28, right: 56, top: 44, bottom: 44 });
     }
     const bottom = rect && rect.height > 0 ? window.innerHeight - rect.top + 20 : 220;
     return clampPadding({ left: 28, right: 28, top: 40, bottom });
@@ -487,44 +711,7 @@ export function createMapView(container, handlers = {}) {
     );
   }
 
-  /* ---------------- 事件 ---------------- */
-
-  const onLine = (e) => {
-    if (state.pickMode) return;
-    const f = e.features?.[0];
-    if (f) handlers.onLineClick?.(f.properties.lineKey);
-  };
-  const onStop = (e) => {
-    if (state.pickMode) return;
-    const f = e.features?.[0];
-    if (f) handlers.onStopClick?.(f.properties.stopKey);
-  };
-
-  map.on('click', 'routes-line', onLine);
-  map.on('click', 'routes-casing', onLine);
-  map.on('click', 'sel-line', onLine);
-  map.on('click', 'sel-casing', onLine);
-  map.on('click', 'stops-circle', onStop);
-  map.on('click', 'line-stops', onStop);
-  map.on('click', 'stop-ring', onStop);
-
-  map.on('click', (e) => {
-    if (state.pickMode) {
-      handlers.onPick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
-      return;
-    }
-    const layers = [
-      'routes-line',
-      'routes-casing',
-      'sel-line',
-      'sel-casing',
-      'stops-circle',
-      'line-stops',
-      'stop-ring',
-    ].filter((id) => map.getLayer(id));
-    const hit = layers.length ? map.queryRenderedFeatures(e.point, { layers }) : [];
-    if (!hit.length) handlers.onBlankClick?.();
-  });
+  /* ---------------- 对外 API ---------------- */
 
   const api = {
     getMap: () => map,
@@ -534,10 +721,14 @@ export function createMapView(container, handlers = {}) {
     setScene(scene, { animate = true } = {}) {
       state.scene = { ...scene };
       state.model = null;
+      state.byKey = new Map();
       state.selection = { lineKey: null, stopKey: null };
       if (styleReady) {
         pushScene();
-        pushModel();
+        syncBundleLayers();
+        pushStops();
+        clearSelectionSources();
+        applyEmphasis();
       }
       fit(scene, animate);
     },
@@ -545,10 +736,13 @@ export function createMapView(container, handlers = {}) {
     /** 填充线路与站点（model 为 null 表示清空） */
     setModel(model, { fit: shouldFit = false, animate = true } = {}) {
       state.model = model;
+      state.byKey = new Map(model ? model.lines.map((l) => [l.key, l]) : []);
       state.selection = { lineKey: null, stopKey: null };
       if (styleReady) {
-        pushModel();
-        applySelection();
+        syncBundleLayers();
+        pushStops();
+        clearSelectionSources();
+        applyEmphasis();
       }
       if (model && shouldFit) {
         fit({ lat: model.center.lat, lon: model.center.lon, radius: model.radius }, animate);
@@ -562,6 +756,7 @@ export function createMapView(container, handlers = {}) {
 
     setPickMode(on) {
       state.pickMode = !!on;
+      clearHover();
       map.getCanvas().style.cursor = on ? 'crosshair' : '';
     },
 
