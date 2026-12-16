@@ -1192,13 +1192,6 @@ function renderLineDetail(line) {
     );
   }
 
-  // 地图上只画到出范围为止时说明一下（全程站点在下面的列表里）
-  if (line.dirs.some((d) => d.cutAtRadius)) {
-    nodes.push(
-      h('p', { class: 'detail-note' }, '地图上只画到驶出范围边界为止（出界即断）；线路全程的站点在下面。'),
-    );
-  }
-
   // 数据是旧版抓的：沿途站有位置但没有名字（联网后「更新数据」可补全）
   const unnamed = dirGroups.reduce((n, d) => n + d.allStops.filter((s) => !s.named).length, 0);
   if (unnamed) {

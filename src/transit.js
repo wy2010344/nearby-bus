@@ -228,44 +228,6 @@ function collectMemberStops(members, stopByKey, center) {
 }
 
 /**
- * 「出界即断」：把一段轨迹截到出半径为止。
- *
- * 线路在范围内往往是「进站 → 上下客 → 继续往外开」，用户关心的是从这儿出发往哪走；
- * 所以每个方向只画到驶出范围边界为止，与半径圆交接在圆周上。
- * minKeep 保证半径内的站点仍然落在轨迹上（否则集束会把它甩掉）。
- * 返回截断后的点列（若整段都在范围内则原样返回）。
- */
-function truncateAtRadius(pts, center, radius, minKeep = -1) {
-  let exitIdx = -1;
-  for (let i = 0; i < pts.length; i++) {
-    if (haversine(center.lat, center.lon, pts[i][1], pts[i][0]) > radius) {
-      exitIdx = i;
-      break;
-    }
-  }
-  if (exitIdx < 0) return pts;
-  const keep = Math.max(exitIdx, minKeep + 1);
-  const out = pts.slice(0, keep);
-  if (keep === exitIdx) {
-    // 与圆周相交：补一个交点就收尾
-    const prev = pts[keep - 1];
-    const cur = pts[keep];
-    if (prev && cur) {
-      const dPrev = haversine(center.lat, center.lon, prev[1], prev[0]);
-      const dCur = haversine(center.lat, center.lon, cur[1], cur[0]);
-      if (dPrev <= radius && dCur > radius) {
-        const t = (radius - dPrev) / Math.max(1e-9, dCur - dPrev);
-        out.push([
-          round5(prev[0] + (cur[0] - prev[0]) * t),
-          round5(prev[1] + (cur[1] - prev[1]) * t),
-        ]);
-      }
-    }
-  }
-  return out;
-}
-
-/**
  * @param {any} raw Overpass JSON（elements: 站点 + route relation；也支持 compactRaw 的紧凑格式）
  * @param {{lat: number, lon: number, radius: number}} center
  */
@@ -404,8 +366,8 @@ export function buildModel(raw, { lat, lon, radius }) {
       continue;
     }
 
-    // 只画“从半径内最先经过的站出发 → 驶出范围为止”的轨迹：
-    // 截掉驶入该站之前的路径（进站轨迹不展示），再截掉驶出半径之后的部分（出界即断）。
+    // 只画“从半径内最先经过的站出发 → 终点”的轨迹：
+    // 截掉驶入该站之前的路径（进站轨迹不展示），保留从投影点起的后半段。
     const relSegs = [];
     const keptWayIds = new Set();
     const segStart = line.segments.length;
@@ -435,44 +397,6 @@ export function buildModel(raw, { lat, lon, radius }) {
       }
     }
 
-    // 出界即断：把轨迹收到半径圆上（每个方向各自算）
-    let cutAtRadius = false;
-    if (relSegs.length) {
-      const flat = [];
-      const chunkLens = [];
-      for (const seg of relSegs) {
-        chunkLens.push(seg.length);
-        for (const p of seg) flat.push(p);
-      }
-      // 半径内的站点必须仍落在轨迹上（不然集束会把它甩掉），截断点不能早于最后一个站内站点
-      let minKeep = -1;
-      for (const p of inRadiusPositioned) {
-        let bestI = -1;
-        let bestD = Infinity;
-        for (let i = 0; i < flat.length; i++) {
-          const dx = flat[i][0] - p.ms.lon;
-          const dy = flat[i][1] - p.ms.lat;
-          const dd = dx * dx + dy * dy;
-          if (dd < bestD) {
-            bestD = dd;
-            bestI = i;
-          }
-        }
-        if (bestI > minKeep) minKeep = bestI;
-      }
-      const cut = truncateAtRadius(flat, { lat, lon }, radius, minKeep);
-      if (cut.length < flat.length) cutAtRadius = true;
-      const cutSegs = [];
-      let idx = 0;
-      for (const len of chunkLens) {
-        const piece = cut.slice(idx, idx + len);
-        idx += len;
-        if (piece.length > 1) cutSegs.push(piece);
-      }
-      relSegs.length = 0;
-      relSegs.push(...cutSegs);
-    }
-
     for (const seg of relSegs) line.segments.push(seg);
     line.dirs.push({
       relId: el.id,
@@ -483,8 +407,6 @@ export function buildModel(raw, { lat, lon, radius }) {
       stopKeys: orderedStopKeys,
       // 全程站点（含半径外），按行驶顺序
       allStops,
-      // 该方向是否在半径边界被截断（地图上只画到出界为止）
-      cutAtRadius,
       // 该方向在 line.segments 里的段范围 [start, end)；null 表示没有可画的几何
       segRange: relSegs.length ? [segStart, line.segments.length] : null,
     });
