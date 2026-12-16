@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>附近公交线网 · 半径内的站点与经过线路</title>
+  <meta name="description" content="定位或在地图上选点，一次看清 500 米内所有公交站、经过的线路与走向，每条线路用不重复的颜色叠在真实地图上。" />
+  <meta name="color-scheme" content="dark" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1115'/%3E%3Cpath d='M6 22 L13 10 L19 18 L26 8' stroke='%23ff6a2b' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="vendor/maplibre-gl.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="map" aria-label="公交线网地图"></div>
+
+  <aside id="panel" aria-label="附近公交线网面板">
+    <header class="head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 17.5 8.8 7.5l4.2 6.2L19 5" />
+            <circle cx="8.8" cy="7.5" r="1.7" fill="currentColor" stroke="none" />
+            <circle cx="13" cy="13.7" r="1.7" fill="currentColor" stroke="none" />
+            <circle cx="19" cy="5" r="1.7" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>附近公交线网</h1>
+          <p>半径内的站点 · 经过的线路 · 一张图看清</p>
+        </div>
+      </div>
+    </header>
+
+    <section class="controls" aria-label="查询条件">
+      <div class="row">
+        <button id="btn-locate" class="btn btn-accent" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3.2M12 18.3v3.2M2.5 12h3.2M18.3 12h3.2"/><circle cx="12" cy="12" r="7.2"/></svg>
+          <span>使用我的位置</span>
+        </button>
+        <button id="btn-pick" class="btn" type="button" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-6.5-5.6-6.5-10.2a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.6" r="2.2"/></svg>
+          <span>地图选点</span>
+        </button>
+        <button id="btn-refresh" class="btn btn-icon" type="button" title="忽略缓存，重新实时查询" aria-label="忽略缓存，重新实时查询">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5v5h-5"/></svg>
+        </button>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span class="field-label">快捷地点</span>
+          <select id="sel-preset"></select>
+        </label>
+        <div class="seg" id="seg-radius" role="group" aria-label="查询半径">
+          <button type="button" data-radius="300">300 m</button>
+          <button type="button" data-radius="500">500 m</button>
+          <button type="button" data-radius="1000">1 km</button>
+        </div>
+      </div>
+      <div class="coord" id="coord-line"></div>
+    </section>
+
+    <div id="notice" class="notice" hidden></div>
+
+    <section class="stats" id="stats" aria-label="统计"></section>
+
+    <div class="tabs" id="tabs" role="tablist" aria-label="列表切换"></div>
+
+    <div class="list" id="list"></div>
+
+    <footer class="foot">
+      <span>数据 © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors（ODbL）</span>
+      <span id="foot-source">线路几何取自 OSM route 关系</span>
+    </footer>
+  </aside>
+
+  <div id="tip" class="tip" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="data/demo-data.js"></script>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

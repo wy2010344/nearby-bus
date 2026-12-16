@@ -1,0 +1,972 @@
+/**
+ * 附近公交线网 · 页面主逻辑
+ *
+ * 流程：定位 / 选点 / 快捷地点 → 半径内公交站 → 经过的线路 → 不重复配色 → 叠在真实底图上
+ * 数据：Overpass API（公共镜像，带本地 IndexedDB 缓存）+ 内置示例快照（data/demo-data.js，离线可用）
+ */
+import { queryOverpass } from './overpass.js';
+import { buildModel, buildConflictGraph } from './transit.js';
+import { assignColors } from './colors.js';
+import { cacheGet, cacheSet } from './cache.js';
+import { createMapView } from './mapview.js';
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_RADIUS = 500;
+
+const PRESETS = [
+  { id: 'kunming-nanping', label: '昆明 · 南屏街', lat: 25.0365, lon: 102.713 },
+  { id: 'beijing-qianmen', label: '北京 · 前门', lat: 39.8994, lon: 116.3956 },
+  { id: 'shanghai-renmin', label: '上海 · 人民广场', lat: 31.2304, lon: 121.4737 },
+  { id: 'guangzhou-beijinglu', label: '广州 · 北京路', lat: 23.1252, lon: 113.2694 },
+  { id: 'chengdu-tianfu', label: '成都 · 天府广场', lat: 30.657, lon: 104.0658 },
+  { id: 'chongqing-jiefangbei', label: '重庆 · 解放碑', lat: 29.5571, lon: 106.577 },
+];
+
+const ICONS = {
+  route:
+    '<circle cx="5.5" cy="18.5" r="2"/><circle cx="18.5" cy="5.5" r="2"/><path d="M7.4 17.3 11 11l4 3.4 2.7-6.9"/>',
+  pin: '<path d="M12 21s-6.5-5.6-6.5-10.2a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.6" r="2.2"/>',
+  bus: '<rect x="5" y="3.5" width="14" height="14" rx="3"/><path d="M5 10.5h14"/><circle cx="8.5" cy="20" r="1.3"/><circle cx="15.5" cy="20" r="1.3"/><path d="M8.2 14h.01M15.8 14h.01"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  warn: '<path d="M12 4 3.5 19h17z"/><path d="M12 10v4.2M12 16.8h.01"/>',
+};
+
+/* ---------------- 小工具 ---------------- */
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+    else if (k === 'dataset') Object.assign(el.dataset, v);
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === 'text') el.textContent = v;
+    else if (k in el) {
+      try {
+        el[k] = v;
+      } catch {
+        el.setAttribute(k, v);
+      }
+    } else el.setAttribute(k, v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c == null || c === false || c === '') continue;
+    el.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+function icon(name, cls = '') {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  return span;
+}
+
+function tint(hex, alphaHex = '2e') {
+  return /^#[0-9a-f]{6}$/i.test(hex || '') ? `${hex}${alphaHex}` : 'rgba(148,163,184,.15)';
+}
+
+/** 向白色混合，给深色面板上的彩色字提亮（地图上的线仍用原色） */
+function lighten(hex, k = 0.32) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return hex || '#cbd5e1';
+  const n = parseInt(m[1], 16);
+  const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => Math.round(v + (255 - v) * k));
+  return `#${ch.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  try {
+    return d.toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return d.toISOString().slice(5, 16).replace('T', ' ');
+  }
+}
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  panel: $('panel'),
+  map: $('map'),
+  notice: $('notice'),
+  stats: $('stats'),
+  tabs: $('tabs'),
+  list: $('list'),
+  selPreset: $('sel-preset'),
+  segRadius: $('seg-radius'),
+  coord: $('coord-line'),
+  footSource: $('foot-source'),
+  btnLocate: $('btn-locate'),
+  btnPick: $('btn-pick'),
+  btnRefresh: $('btn-refresh'),
+  tip: $('tip'),
+  toast: $('toast'),
+};
+
+/* ---------------- 状态 ---------------- */
+
+const state = {
+  center: { lat: 25.0365, lon: 102.713 },
+  radius: DEFAULT_RADIUS,
+  model: null,
+  lineByKey: new Map(),
+  stopByKey: new Map(),
+  source: null, // { kind: 'demo'|'live'|'cache', mirror, elapsedMs, osmTimestamp, capturedAt }
+  loading: null, // { controller, startedAt, mirror, attempt, tickTimer }
+  error: null, // { message }
+  hint: '',
+  selectedLine: null,
+  selectedStop: null,
+  tab: 'lines',
+  pickMode: false,
+  locating: false,
+};
+
+let querySeq = 0;
+
+/* ---------------- 地图 ---------------- */
+
+const mapView = createMapView(els.map, {
+  onLineClick: (key) => selectLine(key),
+  onStopClick: (key) => selectStop(key),
+  onBlankClick: () => clearSelection(),
+  onPick: ({ lat, lon }) => {
+    setPickMode(false);
+    state.center = { lat, lon };
+    runLiveQuery();
+  },
+});
+const map = mapView.getMap();
+// 调试句柄：控制台可用 __nearbyBus.map / __nearbyBus.state 检查状态
+window.__nearbyBus = { mapView, get state() { return state; } };
+
+function hideTip() {
+  els.tip.hidden = true;
+}
+
+function placeTip(e) {
+  els.tip.hidden = false;
+  const pad = 14;
+  const tw = els.tip.offsetWidth;
+  const th = els.tip.offsetHeight;
+  const cx = e.point?.x ?? e.clientX ?? 0;
+  const cy = e.point?.y ?? e.clientY ?? 0;
+  let x = cx + pad;
+  let y = cy + pad;
+  if (x + tw > window.innerWidth - 8) x = cx - tw - pad;
+  if (y + th > window.innerHeight - 8) y = cy - th - pad;
+  els.tip.style.left = `${Math.max(8, x)}px`;
+  els.tip.style.top = `${Math.max(8, y)}px`;
+}
+
+const tipLine = (oe) => {
+  if (state.pickMode || state.loading) return;
+  const key = oe.features?.[0]?.properties?.lineKey;
+  const line = key ? state.lineByKey.get(key) : null;
+  if (!line) return;
+  map.getCanvas().style.cursor = 'pointer';
+  const sub = `${lineSubtitle(line)}${line.displayStopKeys.length ? ` · 半径内 ${line.displayStopKeys.length} 站` : ''}`;
+  els.tip.className = 'tip';
+  els.tip.replaceChildren(
+    h('span', { class: 'tip-dot', style: { background: line.color } }),
+    h('div', { class: 'tip-main' }, h('b', {}, line.title), h('small', {}, sub)),
+  );
+  placeTip(oe);
+};
+
+const tipStop = (oe) => {
+  if (state.pickMode || state.loading) return;
+  const key = oe.features?.[0]?.properties?.stopKey;
+  const stop = key ? state.stopByKey.get(key) : null;
+  if (!stop) return;
+  map.getCanvas().style.cursor = 'pointer';
+  els.tip.className = 'tip stop-tip';
+  els.tip.replaceChildren(
+    h('span', { class: 'tip-dot' }),
+    h('div', { class: 'tip-main' }, h('b', {}, stop.name), h('small', {}, `${stop.dist} m · 经过 ${stop.lines.length} 条线路`)),
+  );
+  placeTip(oe);
+};
+
+map.on('mousemove', 'routes-line', tipLine);
+map.on('mousemove', 'sel-line', tipLine);
+map.on('mouseleave', 'routes-line', () => {
+  if (!state.pickMode) map.getCanvas().style.cursor = '';
+  hideTip();
+});
+map.on('mouseleave', 'sel-line', () => {
+  if (!state.pickMode) map.getCanvas().style.cursor = '';
+  hideTip();
+});
+map.on('mousemove', 'stops-circle', tipStop);
+map.on('mousemove', 'line-stops', tipStop);
+map.on('mouseleave', 'stops-circle', () => {
+  if (!state.pickMode) map.getCanvas().style.cursor = '';
+  hideTip();
+});
+map.on('mouseleave', 'line-stops', () => {
+  if (!state.pickMode) map.getCanvas().style.cursor = '';
+  hideTip();
+});
+
+/* ---------------- 数据加载 ---------------- */
+
+function getDemo() {
+  const d = window.__NEARBY_BUS_DEMO__;
+  return d && d.raw && d.meta ? d : null;
+}
+
+function isDemoScene(lat, lon, radius) {
+  const d = getDemo();
+  return (
+    !!d &&
+    Math.abs(d.meta.lat - lat) < 1e-4 &&
+    Math.abs(d.meta.lon - lon) < 1e-4 &&
+    d.meta.radius === radius
+  );
+}
+
+function abortLive() {
+  if (!state.loading) return;
+  const l = state.loading;
+  state.loading = null;
+  clearInterval(l.tickTimer);
+  l.controller.abort();
+}
+
+/** 把原始 Overpass JSON 变成模型 + 配色，并显示到地图与列表 */
+function applyRaw(raw, source) {
+  const model = buildModel(raw, { lat: state.center.lat, lon: state.center.lon, radius: state.radius });
+  const conflicts = buildConflictGraph(model.lines);
+  const colors = assignColors(
+    model.lines.map((l) => l.key),
+    conflicts,
+  );
+  for (const line of model.lines) line.color = colors.get(line.key) || '#64748b';
+
+  state.model = model;
+  state.lineByKey = new Map(model.lines.map((l) => [l.key, l]));
+  state.stopByKey = new Map(model.stops.map((s) => [s.key, s]));
+
+  // 同名的双向站台只算一个“站”用于列表展示与计数（地图上仍画全部站台）
+  for (const line of model.lines) {
+    const seen = new Set();
+    const keys = [];
+    for (const k of line.stopKeys) {
+      const name = state.stopByKey.get(k)?.name ?? k;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      keys.push(k);
+    }
+    line.displayStopKeys = keys;
+  }
+  state.source = source;
+  state.error = null;
+  state.hint = '';
+  state.selectedLine = null;
+  state.selectedStop = null;
+
+  mapView.setModel(model, { fit: false });
+  renderAll();
+}
+
+function loadDemo({ initial = false } = {}) {
+  const d = getDemo();
+  if (!d) return false;
+  abortLive();
+  querySeq++;
+  state.error = null;
+  state.hint = '';
+  state.center = { lat: d.meta.lat, lon: d.meta.lon };
+  state.radius = d.meta.radius;
+  state.tab = 'lines';
+  mapView.setScene({ lat: d.meta.lat, lon: d.meta.lon, radius: d.meta.radius }, { animate: !initial });
+  applyRaw(d.raw, {
+    kind: 'demo',
+    label: d.meta.label,
+    mirror: d.meta.mirror,
+    osmTimestamp: d.meta.osmTimestamp,
+    capturedAt: d.meta.capturedAt,
+  });
+  return true;
+}
+
+async function runLiveQuery({ force = false } = {}) {
+  abortLive();
+  const seq = ++querySeq;
+  state.error = null;
+  state.hint = '';
+  const { lat, lon } = state.center;
+  const radius = state.radius;
+  const key = `q:${lat.toFixed(5)},${lon.toFixed(5)},${radius}`;
+
+  // 1) 先看缓存（同一中心点 + 半径，6 小时内）
+  if (!force) {
+    const hit = await cacheGet(key, CACHE_TTL_MS);
+    if (seq !== querySeq) return;
+    if (hit?.res?.data) {
+      state.selectedLine = null;
+      state.selectedStop = null;
+      mapView.setScene({ lat, lon, radius });
+      applyRaw(hit.res.data, {
+        kind: 'cache',
+        mirror: hit.res.mirror,
+        elapsedMs: hit.res.elapsedMs,
+        osmTimestamp: hit.res.osmTimestamp,
+        capturedAt: hit.t,
+      });
+      return;
+    }
+  }
+  if (seq !== querySeq) return;
+
+  // 2) 清空旧结果，进入加载态
+  state.model = null;
+  state.source = null;
+  state.lineByKey = new Map();
+  state.stopByKey = new Map();
+  state.selectedLine = null;
+  state.selectedStop = null;
+  state.tab = 'lines';
+  mapView.setScene({ lat, lon, radius });
+
+  const controller = new AbortController();
+  const loading = { controller, startedAt: performance.now(), mirror: null, attempt: 0, tickTimer: 0 };
+  state.loading = loading;
+  loading.tickTimer = setInterval(() => {
+    if (seq === querySeq) renderNotice();
+  }, 700);
+  renderAll();
+
+  // 3) 请求 Overpass（内部会按镜像逐个重试）
+  try {
+    const res = await queryOverpass({
+      lat,
+      lon,
+      radius,
+      signal: controller.signal,
+      onProgress: (p) => {
+        if (seq !== querySeq) return;
+        loading.mirror = p.mirror;
+        loading.attempt = p.attempt;
+        renderNotice();
+      },
+    });
+    if (seq !== querySeq) return;
+    state.loading = null;
+    clearInterval(loading.tickTimer);
+    const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
+    cacheSet(key, {
+      res: { data: res.data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
+    });
+    applyRaw(res.data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp });
+  } catch (err) {
+    if (seq !== querySeq) return;
+    state.loading = null;
+    clearInterval(loading.tickTimer);
+    if (err?.name === 'AbortError') {
+      renderAll();
+      return;
+    }
+    state.error = { message: err?.message || String(err) };
+    renderAll();
+  }
+}
+
+/* ---------------- 选择 / 交互 ---------------- */
+
+function scrollRowIntoView(selector) {
+  requestAnimationFrame(() => {
+    try {
+      els.list.querySelector(selector)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+const sel = (key) => (window.CSS?.escape ? CSS.escape(key) : String(key).replace(/"/g, '\\"'));
+
+function selectLine(key) {
+  if (!state.model || state.loading) return;
+  state.selectedLine = state.selectedLine === key ? null : key;
+  state.selectedStop = null;
+  state.tab = 'lines';
+  mapView.setSelection({ lineKey: state.selectedLine, stopKey: null });
+  renderAll();
+  if (state.selectedLine) scrollRowIntoView(`[data-line="${sel(state.selectedLine)}"]`);
+}
+
+function selectStop(key) {
+  if (!state.model || state.loading) return;
+  state.selectedStop = state.selectedStop === key ? null : key;
+  state.selectedLine = null;
+  if (state.selectedStop) state.tab = 'stops';
+  mapView.setSelection({ lineKey: null, stopKey: state.selectedStop });
+  renderAll();
+  if (state.selectedStop) scrollRowIntoView(`[data-stop="${sel(state.selectedStop)}"]`);
+}
+
+function clearSelection() {
+  if (!state.selectedLine && !state.selectedStop) return;
+  state.selectedLine = null;
+  state.selectedStop = null;
+  mapView.setSelection({ lineKey: null, stopKey: null });
+  renderAll();
+}
+
+function setPickMode(on) {
+  state.pickMode = !!on;
+  mapView.setPickMode(state.pickMode);
+  els.btnPick.setAttribute('aria-pressed', state.pickMode ? 'true' : 'false');
+  els.btnPick.querySelector('span').textContent = state.pickMode ? '点击地图…' : '地图选点';
+  if (state.pickMode) toast('点击地图任意位置，查询该点半径内的公交线网（Esc 取消）');
+}
+
+let toastTimer = 0;
+function toast(msg, kind = 'info', ms = 3600) {
+  clearTimeout(toastTimer);
+  els.toast.textContent = msg;
+  els.toast.className = `toast${kind === 'error' ? ' error' : ''}`;
+  els.toast.hidden = false;
+  toastTimer = window.setTimeout(() => {
+    els.toast.hidden = true;
+  }, ms);
+}
+
+function locateMe() {
+  if (!navigator.geolocation) {
+    toast('当前浏览器不支持定位，请用「地图选点」。', 'error');
+    return;
+  }
+  if (state.locating) return;
+  state.locating = true;
+  els.btnLocate.disabled = true;
+  els.btnLocate.classList.add('is-busy');
+  toast('正在获取定位…');
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      state.locating = false;
+      els.btnLocate.disabled = false;
+      els.btnLocate.classList.remove('is-busy');
+      const { latitude, longitude, accuracy } = pos.coords;
+      state.center = { lat: latitude, lon: longitude };
+      if (accuracy > 1500) {
+        toast(`定位精度较低（约 ±${Math.round(accuracy / 1000)} km，可能来自网络），结果未必真在你附近`, 'error', 5200);
+      } else {
+        toast(`已定位（约 ±${Math.round(accuracy)} m），正在查询…`);
+      }
+      runLiveQuery();
+    },
+    (err) => {
+      state.locating = false;
+      els.btnLocate.disabled = false;
+      els.btnLocate.classList.remove('is-busy');
+      const hint = {
+        1: '定位权限被拒绝：请在地址栏允许位置权限',
+        2: '暂时拿不到位置信息',
+        3: '定位超时',
+      };
+      toast(`${hint[err?.code] || err?.message || '定位失败'}，可以改用「地图选点」。`, 'error', 4600);
+    },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
+  );
+}
+
+/* ---------------- 渲染：统计 / 标签 ---------------- */
+
+function stat(value, label) {
+  return h(
+    'div',
+    { class: `stat${value ? '' : ' is-zero'}` },
+    h('b', {}, value == null ? '—' : String(value)),
+    h('span', {}, label),
+  );
+}
+
+function renderStats() {
+  const s = state.model?.stats;
+  els.stats.replaceChildren(
+    stat(s?.stopCount, '半径内站点'),
+    stat(s?.lineCount, '线路（合并）'),
+    stat(s?.routeCount, '路径（含上下行）'),
+  );
+}
+
+function renderTabs() {
+  const counts = {
+    lines: state.model?.lines.length ?? 0,
+    stops: state.model?.stops.length ?? 0,
+  };
+  const tab = (id, label) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': state.tab === id ? 'true' : 'false',
+        class: state.tab === id ? 'on' : '',
+        onClick: () => {
+          if (state.tab === id) return;
+          state.tab = id;
+          renderTabs();
+          renderList();
+          els.list.scrollTop = 0;
+        },
+      },
+      label,
+      h('span', { class: 'count' }, String(counts[id])),
+    );
+  els.tabs.replaceChildren(tab('lines', '线路'), tab('stops', '站点'));
+}
+
+/* ---------------- 渲染：提示区 ---------------- */
+
+function renderNotice() {
+  const { loading, error, hint } = state;
+
+  if (loading) {
+    const sec = Math.max(0, Math.round((performance.now() - loading.startedAt) / 1000));
+    els.notice.className = 'notice loading';
+    els.notice.replaceChildren(
+      h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+      h(
+        'div',
+        { class: 'notice-body' },
+        h('b', {}, loading.mirror ? `正在查询 OpenStreetMap · 节点 ${loading.mirror}` : '正在连接 Overpass 镜像…'),
+        h(
+          'small',
+          {},
+          `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 公共节点通常需 10–60 秒，结果会缓存 6 小时`,
+        ),
+      ),
+      h(
+        'button',
+        {
+          class: 'link-btn',
+          type: 'button',
+          onClick: () => {
+            abortLive();
+            querySeq++;
+            state.hint = '已取消这次查询。';
+            renderAll();
+          },
+        },
+        '取消',
+      ),
+    );
+    els.notice.hidden = false;
+    return;
+  }
+
+  if (error) {
+    const demo = getDemo();
+    els.notice.className = 'notice error';
+    els.notice.replaceChildren(
+      h('b', {}, '实时查询没有成功'),
+      h('p', { title: error.message }, error.message),
+      h(
+        'div',
+        { class: 'notice-actions' },
+        h('button', { class: 'btn', type: 'button', onClick: () => runLiveQuery({ force: true }) }, '重试'),
+        demo
+          ? h('button', { class: 'btn', type: 'button', onClick: () => loadDemo() }, '载入内置示例')
+          : null,
+      ),
+    );
+    els.notice.hidden = false;
+    return;
+  }
+
+  if (hint) {
+    els.notice.className = 'notice loading';
+    els.notice.replaceChildren(
+      h(
+        'div',
+        { class: 'notice-body' },
+        h('b', {}, hint),
+        h('small', {}, 'Overpass 公共节点有时繁忙，可以重试，或先看内置示例。'),
+      ),
+      h('button', { class: 'link-btn', type: 'button', onClick: () => runLiveQuery({ force: true }) }, '重试'),
+    );
+    els.notice.hidden = false;
+    return;
+  }
+
+  els.notice.hidden = true;
+  els.notice.replaceChildren();
+}
+
+/* ---------------- 渲染：列表 ---------------- */
+
+function emptyState({ art = 'bus', title, desc }) {
+  return h(
+    'div',
+    { class: 'empty' },
+    h('div', { class: 'empty-art' }, icon(art)),
+    h('strong', {}, title),
+    desc ? h('span', {}, desc) : null,
+  );
+}
+
+function skeleton() {
+  return h(
+    'div',
+    { class: 'skeleton', 'aria-hidden': 'true' },
+    ...Array.from({ length: 6 }, () => h('div', { class: 'sk-row' })),
+  );
+}
+
+function lineSubtitle(line) {
+  const dirs = [...new Set(line.dirs.map((d) => d.dir).filter(Boolean))];
+  if (!dirs.length) return `${line.dirs.length} 个方向 · 无起终点标注`;
+  if (dirs.length === 1) return dirs[0];
+  if (dirs.length === 2) {
+    const [a, b] = dirs.map((t) => t.split(' → '));
+    if (a?.length === 2 && b?.length === 2 && a[0] === b[1] && a[1] === b[0]) {
+      return `${a[0]} ⇄ ${a[1]}`;
+    }
+  }
+  return `${dirs.slice(0, 2).join(' · ')} 等 ${dirs.length} 个方向`;
+}
+
+function renderLineDetail(line) {
+  const nodes = [];
+  const dirTexts = [...new Set(line.dirs.map((d) => d.dir).filter(Boolean))];
+  if (dirTexts.length) {
+    nodes.push(
+      h(
+        'div',
+        {},
+        h('div', { class: 'detail-label' }, '方向'),
+        h('ul', { class: 'detail-dirs' }, dirTexts.map((t) => h('li', {}, t))),
+      ),
+    );
+  }
+
+  const stops = line.displayStopKeys.map((k) => state.stopByKey.get(k)).filter(Boolean);
+  if (stops.length) {
+    nodes.push(
+      h(
+        'div',
+        {},
+        h('div', { class: 'detail-label' }, '半径内停靠站点 · 按行驶顺序'),
+        h(
+          'div',
+          { class: 'chips' },
+          stops.map((st, i) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'stop-chip',
+                title: `${st.name} · 距中心 ${st.dist} m`,
+                onClick: (e) => {
+                  e.stopPropagation();
+                  selectStop(st.key);
+                },
+              },
+              h('span', { class: 'idx' }, String(i + 1)),
+              st.name,
+              st.dist <= 35 ? h('span', { class: 'to-you' }, '· 就在中心') : null,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  if (!line.segments.length) {
+    nodes.push(
+      h('p', { class: 'detail-note' }, 'OSM 里这条线路关系没有路径几何，地图上画不出线，只能列出站点。'),
+    );
+  } else if (!stops.length) {
+    nodes.push(
+      h('p', { class: 'detail-note' }, '这条关系包含半径内的途经节点，但成员里没有可识别的站点信息。'),
+    );
+  }
+
+  const relId = line.relIds[0];
+  nodes.push(
+    h(
+      'div',
+      { class: 'detail-note' },
+      `${line.relIds.length} 个 OSM 路径关系 · ${line.segments.length} 段路径 · `,
+      h(
+        'a',
+        {
+          class: 'detail-link',
+          href: `https://www.openstreetmap.org/relation/${relId}`,
+          target: '_blank',
+          rel: 'noreferrer',
+        },
+        '在 OSM 查看来源',
+      ),
+    ),
+  );
+  return h('div', { class: 'line-detail' }, nodes);
+}
+
+function renderLinesTab() {
+  const { model } = state;
+  if (!model.stops.length) {
+    return emptyState({
+      art: 'bus',
+      title: '这个范围里没有找到公交站',
+      desc: 'OSM 在这一带可能没有标注站台。试试放大半径、换一个位置，或直接点「地图选点」到路口试试。',
+    });
+  }
+  if (!model.lines.length) {
+    return emptyState({
+      art: 'route',
+      title: `找到 ${model.stops.length} 个站点，但没有线路关系包含它们`,
+      desc: '通常是 OSM 只画了站台、还没画 route 关系；可以换到更中心的位置试试。',
+    });
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const line of model.lines) {
+    const selected = state.selectedLine === line.key;
+    frag.append(
+      h(
+        'article',
+        { class: `line${selected ? ' is-selected' : ''}`, dataset: { line: line.key } },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'line-head',
+            'aria-expanded': selected ? 'true' : 'false',
+            onClick: () => selectLine(line.key),
+          },
+          h('span', { class: 'line-swatch', style: { background: line.color } }),
+          h(
+            'span',
+            {
+              class: 'line-badge',
+              style: {
+                background: tint(line.color, '30'),
+                color: lighten(line.color, 0.3),
+                boxShadow: `inset 0 0 0 1px ${tint(line.color, '66')}`,
+              },
+            },
+            line.badge,
+          ),
+          h(
+            'span',
+            { class: 'line-main' },
+            h('span', { class: 'line-title' }, line.title),
+            h('span', { class: 'line-sub' }, lineSubtitle(line)),
+          ),
+          h('span', { class: 'line-count' }, `${line.displayStopKeys.length} 站`),
+        ),
+        selected ? renderLineDetail(line) : null,
+      ),
+    );
+  }
+  return frag;
+}
+
+function renderStopsTab() {
+  const { model } = state;
+  if (!model.stops.length) {
+    return emptyState({
+      art: 'pin',
+      title: '这个范围里没有找到公交站',
+      desc: '试试放大半径或换个位置。',
+    });
+  }
+  const frag = document.createDocumentFragment();
+  if (state.selectedStop) {
+    const st = state.stopByKey.get(state.selectedStop);
+    if (st) {
+      frag.append(
+        h(
+          'div',
+          { class: 'radar-banner' },
+          h('span', {}, '站点辐射 · ', h('b', {}, st.name), ` · 经过 ${st.lines.length} 条线路`),
+          h('button', { class: 'link-btn', type: 'button', onClick: () => clearSelection() }, '清除'),
+        ),
+      );
+    }
+  }
+  for (const st of model.stops) {
+    const selected = state.selectedStop === st.key;
+    frag.append(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: `stop${selected ? ' is-selected' : ''}`,
+          dataset: { stop: st.key },
+          title: `${st.name} · 距中心 ${st.dist} m`,
+          onClick: () => selectStop(st.key),
+        },
+        h('span', { class: 'stop-dot', 'aria-hidden': 'true' }),
+        h(
+          'span',
+          { class: 'stop-main' },
+          h(
+            'span',
+            { class: 'stop-top' },
+            h('span', { class: 'stop-name' }, st.name),
+            h('span', { class: 'stop-dist' }, `${st.dist} m`),
+          ),
+          h(
+            'span',
+            { class: 'stop-lines' },
+            st.lines.map((k) => {
+              const l = state.lineByKey.get(k);
+              if (!l) return null;
+              return h(
+                'span',
+                {
+                  class: 'mini-badge',
+                  style: {
+                    background: tint(l.color, '30'),
+                    color: lighten(l.color, 0.36),
+                    boxShadow: `inset 0 0 0 1px ${tint(l.color, '59')}`,
+                  },
+                },
+                l.badge,
+              );
+            }),
+          ),
+        ),
+      ),
+    );
+  }
+  return frag;
+}
+
+function renderList() {
+  if (state.loading) {
+    els.list.replaceChildren(skeleton());
+    return;
+  }
+  if (!state.model) {
+    els.list.replaceChildren();
+    return;
+  }
+  els.list.replaceChildren(state.tab === 'stops' ? renderStopsTab() : renderLinesTab());
+}
+
+/* ---------------- 渲染：状态栏 / 页脚 ---------------- */
+
+function sourceText() {
+  if (state.loading) return '正在查询 Overpass 实时数据…';
+  if (state.error) return '实时查询失败 · 可重试或载入内置示例';
+  if (state.hint) return '已取消查询';
+  const s = state.source;
+  if (!s) return '线路几何取自 OSM route 关系';
+  if (s.kind === 'demo') {
+    return `内置示例快照 · ${s.label || ''} · OSM 数据 ${fmtTime(s.osmTimestamp)} · 采集 ${fmtTime(s.capturedAt)}`;
+  }
+  if (s.kind === 'cache') {
+    return `本地缓存 · ${s.mirror || 'overpass'} · 采集 ${fmtTime(s.capturedAt)} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
+  }
+  return `实时查询 · ${s.mirror} · 用时 ${(s.elapsedMs / 1000).toFixed(1)} 秒 · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
+}
+
+function syncControls() {
+  const match = PRESETS.find(
+    (p) => Math.abs(p.lat - state.center.lat) < 2e-4 && Math.abs(p.lon - state.center.lon) < 2e-4,
+  );
+  els.selPreset.value = match ? match.id : '__custom';
+  for (const b of els.segRadius.querySelectorAll('button')) {
+    b.classList.toggle('on', Number(b.dataset.radius) === state.radius);
+  }
+  els.coord.replaceChildren(
+    h('span', {}, `中心 ${state.center.lat.toFixed(5)}, ${state.center.lon.toFixed(5)}`),
+    h('span', {}, `半径 ${state.radius >= 1000 ? `${state.radius / 1000} km` : `${state.radius} m`}`),
+  );
+  els.btnRefresh.classList.toggle('is-busy', !!state.loading);
+  els.btnRefresh.disabled = !!state.loading;
+  els.footSource.textContent = sourceText();
+  els.footSource.title = sourceText();
+}
+
+function renderAll() {
+  renderNotice();
+  renderStats();
+  renderTabs();
+  renderList();
+  syncControls();
+}
+
+/* ---------------- 事件绑定 ---------------- */
+
+function fillPresets() {
+  els.selPreset.replaceChildren();
+  for (const p of PRESETS) {
+    const demo = isDemoScene(p.lat, p.lon, DEFAULT_RADIUS);
+    els.selPreset.append(h('option', { value: p.id }, demo ? `${p.label}（内置示例）` : p.label));
+  }
+  els.selPreset.append(h('option', { value: '__custom', hidden: true }, '自定义位置'));
+}
+
+function bindEvents() {
+  els.btnLocate.addEventListener('click', locateMe);
+
+  els.btnPick.addEventListener('click', () => setPickMode(!state.pickMode));
+
+  els.btnRefresh.addEventListener('click', () => {
+    if (state.loading) return;
+    runLiveQuery({ force: true });
+  });
+
+  els.selPreset.addEventListener('change', () => {
+    const p = PRESETS.find((x) => x.id === els.selPreset.value);
+    if (!p) return;
+    abortLive();
+    state.center = { lat: p.lat, lon: p.lon };
+    state.radius = DEFAULT_RADIUS;
+    if (isDemoScene(p.lat, p.lon, DEFAULT_RADIUS)) loadDemo();
+    else runLiveQuery();
+  });
+
+  els.segRadius.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-radius]');
+    if (!btn) return;
+    const r = Number(btn.dataset.radius);
+    if (!r || r === state.radius) return;
+    state.radius = r;
+    if (isDemoScene(state.center.lat, state.center.lon, r)) {
+      loadDemo();
+    } else {
+      runLiveQuery();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (state.pickMode) {
+      setPickMode(false);
+      return;
+    }
+    clearSelection();
+  });
+}
+
+/* ---------------- 启动 ---------------- */
+
+function boot() {
+  fillPresets();
+  bindEvents();
+  if (!loadDemo({ initial: true })) {
+    renderAll();
+    runLiveQuery();
+  }
+}
+
+boot();

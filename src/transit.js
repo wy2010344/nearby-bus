@@ -1,0 +1,213 @@
+/**
+ * 把 Overpass 原始 JSON 整理成画图 / 列表需要的模型：
+ *   stops  —— 半径内的站点（含距离、经过的线路 key）
+ *   lines  —— 按线路编号合并后的线路（合并上下行、多条 route 关系）
+ *             每条线路带：颜色（后填）、分段几何、经过的半径内站点、共享 way（用于冲突着色）
+ */
+
+export function haversine(lat1, lon1, lat2, lon2) {
+  const R = 6371008.8;
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+const round5 = (v) => Math.round(v * 1e5) / 1e5;
+const BUS_ROUTE = /^(bus|trolleybus|share_taxi|minibus)$/i;
+
+function cleanText(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * @param {any} raw Overpass JSON（elements: 站点 + route relation）
+ * @param {{lat: number, lon: number, radius: number}} center
+ */
+export function buildModel(raw, { lat, lon, radius }) {
+  const stops = [];
+  const stopByKey = new Map();
+
+  for (const el of raw?.elements ?? []) {
+    if (el.type !== 'node' && el.type !== 'way') continue;
+    const sLat = el.lat ?? el.center?.lat;
+    const sLon = el.lon ?? el.center?.lon;
+    if (typeof sLat !== 'number' || typeof sLon !== 'number') continue;
+    const key = (el.type === 'node' ? 'n' : 'w') + el.id;
+    if (stopByKey.has(key)) continue;
+    const stop = {
+      key,
+      name: cleanText(el.tags?.name) || '未命名站点',
+      lat: sLat,
+      lon: sLon,
+      dist: Math.round(haversine(lat, lon, sLat, sLon)),
+      lines: [],
+    };
+    stops.push(stop);
+    stopByKey.set(key, stop);
+  }
+  stops.sort((a, b) => a.dist - b.dist || a.name.localeCompare(b.name, 'zh-Hans-CN'));
+
+  const lineMap = new Map();
+  let routeCount = 0;
+
+  for (const el of raw?.elements ?? []) {
+    if (el.type !== 'relation') continue;
+    const t = el.tags || {};
+    if (t.type !== 'route' || !BUS_ROUTE.test(t.route || '')) continue;
+    routeCount++;
+
+    const fullName = cleanText(t.name);
+    const ref = cleanText(t.ref);
+    const head = fullName ? cleanText(fullName.split(/[：:]/)[0]) : '';
+    const key = ref || head || `r${el.id}`;
+
+    let line = lineMap.get(key);
+    if (!line) {
+      line = {
+        key,
+        ref,
+        badge: ref || head || key,
+        title: head || ref || fullName || `relation ${el.id}`,
+        names: [],
+        dirs: [],
+        segments: [],
+        wayIds: new Set(),
+        stopKeySet: new Set(),
+        stopKeys: [],
+        relIds: [],
+        color: null,
+      };
+      lineMap.set(key, line);
+    }
+    if (!line.ref && ref) line.ref = ref;
+    if (fullName && !line.names.includes(fullName)) line.names.push(fullName);
+    line.relIds.push(el.id);
+
+    const relSegs = [];
+    const orderedStopKeys = [];
+    for (const m of el.members || []) {
+      if (m.type === 'way') {
+        line.wayIds.add(m.ref);
+        const stopKey = 'w' + m.ref;
+        if (stopByKey.has(stopKey) && !orderedStopKeys.includes(stopKey)) orderedStopKeys.push(stopKey);
+        const g = m.geometry;
+        if (Array.isArray(g) && g.length > 1) {
+          const pts = [];
+          for (const p of g) {
+            if (typeof p?.lat !== 'number' || typeof p?.lon !== 'number') continue;
+            const lo = round5(p.lon);
+            const la = round5(p.lat);
+            const prev = pts[pts.length - 1];
+            if (!prev || prev[0] !== lo || prev[1] !== la) pts.push([lo, la]);
+          }
+          if (pts.length > 1) relSegs.push(pts);
+        }
+      } else if (m.type === 'node') {
+        const stopKey = 'n' + m.ref;
+        if (stopByKey.has(stopKey) && !orderedStopKeys.includes(stopKey)) orderedStopKeys.push(stopKey);
+      }
+    }
+
+    const from = cleanText(t.from);
+    const to = cleanText(t.to);
+    let dir = '';
+    if (from && to) dir = `${from} → ${to}`;
+    else if (/[：:]/.test(fullName)) dir = cleanText(fullName.replace(/^[^：:]*[：:]\s*/, ''));
+
+    line.dirs.push({
+      relId: el.id,
+      dir,
+      from,
+      to,
+      segCount: relSegs.length,
+      stopKeys: orderedStopKeys,
+    });
+    for (const seg of relSegs) line.segments.push(seg);
+    for (const sk of orderedStopKeys) {
+      if (!line.stopKeySet.has(sk)) {
+        line.stopKeySet.add(sk);
+        line.stopKeys.push(sk);
+      }
+    }
+  }
+
+  const lines = [...lineMap.values()];
+  for (const line of lines) {
+    for (const sk of line.stopKeys) {
+      const st = stopByKey.get(sk);
+      if (st && !st.lines.includes(line.key)) st.lines.push(line.key);
+    }
+  }
+  // 只保留真正有线路经过的站点（OSM 里有些孤立站台没被任何 route 关系引用）
+  const keptStops = stops.filter((s) => s.lines.length > 0);
+  stops.length = 0;
+  stops.push(...keptStops);
+
+  // 线路排序：按编号自然序（1路、2路、K1路、Z53路……）
+  lines.sort(
+    (a, b) =>
+      a.badge.localeCompare(b.badge, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }) ||
+      a.key.localeCompare(b.key),
+  );
+
+  let pointCount = 0;
+  let segmentCount = 0;
+  for (const l of lines) {
+    segmentCount += l.segments.length;
+    for (const s of l.segments) pointCount += s.length;
+  }
+
+  return {
+    center: { lat, lon },
+    radius,
+    stops,
+    lines,
+    stats: {
+      stopCount: stops.length,
+      lineCount: lines.length,
+      routeCount,
+      segmentCount,
+      pointCount,
+    },
+  };
+}
+
+/**
+ * 冲突图：两条线路若共享同一段道路（way）或停靠同一站点，就算“相邻”，配色时尽量拉开。
+ * @param {ReturnType<typeof buildModel>['lines']} lines
+ * @returns {Map<string, Set<string>>}
+ */
+export function buildConflictGraph(lines) {
+  const graph = new Map(lines.map((l) => [l.key, new Set()]));
+  const ways = lines.map((l) => l.wayIds);
+  for (let i = 0; i < lines.length; i++) {
+    for (let j = i + 1; j < lines.length; j++) {
+      const a = lines[i];
+      const b = lines[j];
+      let conflict = false;
+      for (const w of ways[i]) {
+        if (ways[j].has(w)) {
+          conflict = true;
+          break;
+        }
+      }
+      if (!conflict) {
+        for (const s of a.stopKeySet) {
+          if (b.stopKeySet.has(s)) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (conflict) {
+        graph.get(a.key).add(b.key);
+        graph.get(b.key).add(a.key);
+      }
+    }
+  }
+  return graph;
+}
