@@ -18,6 +18,10 @@ function srgbFromLinear(c) {
   return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
 }
 
+function srgbToLinear(c) {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
 /** OKLCH → OKLab */
 function oklchToOklab(L, C, hueDeg) {
   const h = (hueDeg * Math.PI) / 180;
@@ -209,4 +213,42 @@ export function assignColors(keys, conflicts) {
 
   for (let i = 0; i < n; i++) result.set(order[i], assigned[i]);
   return new Map([...result].map(([k, v]) => [k, v.hex]));
+}
+
+/* ---------------- 主题化：同一套色相在不同底色下的明度微调 ---------------- */
+
+/** #rrggbb → OKLCH（解析失败返回 null） */
+export function hexToOklch(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex ?? '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const r = srgbToLinear(((n >> 16) & 255) / 255);
+  const g = srgbToLinear(((n >> 8) & 255) / 255);
+  const b = srgbToLinear((n & 255) / 255);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const mm = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const L = 0.2104542553 * l + 0.793617785 * mm - 0.0040720468 * s;
+  const A = 1.9779984951 * l - 2.428592205 * mm + 0.4505937099 * s;
+  const B = 0.0259040371 * l + 0.7827717662 * mm - 0.808675766 * s;
+  const C = Math.hypot(A, B);
+  let h = (Math.atan2(B, A) * 180) / Math.PI;
+  if (h < 0) h += 360;
+  return { L, C, h };
+}
+
+/**
+ * 同一套线路配色在浅色 / 深色底图上的微调。
+ *
+ * 夜间底图偏暗，配色保持原样（OKLCH L 0.55–0.71 对比度足够）；
+ * 白天底图偏亮，同样的明度会显得发灰，于是把明度压低、彩度略提，
+ * 在浅色底上对比度约提升到 3:1，同时色相不变，线路之间仍然两两可分。
+ */
+export function adaptColorForTheme(hex, theme) {
+  if (theme !== 'day') return hex;
+  const c = hexToOklch(hex);
+  if (!c) return hex;
+  const L = Math.max(0.42, c.L - 0.07);
+  const C = Math.min(0.2, c.C * 1.06);
+  return oklchToHex(L, C, c.h) || hex;
 }

@@ -8,10 +8,19 @@ import { dirname, resolve } from 'node:path';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.js';
 import { buildCityQuery } from '../src/overpass.js';
 import { CITIES, findCity } from '../src/cities.js';
-import { assignColors, makeCandidates } from '../src/colors.js';
+import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '../src/colors.js';
 import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
 import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.js';
 import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.js';
+import {
+  isDayTime,
+  resolveTheme,
+  nextMode,
+  msUntilNextSwitch,
+  THEME_MODES,
+  DAY_START_HOUR,
+  DAY_END_HOUR,
+} from '../src/theme.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const raw = JSON.parse(await readFile(resolve(root, 'data/demo-raw.json'), 'utf8'));
@@ -476,6 +485,50 @@ const fine = Math.abs(sliderToRadius(radiusToSlider(600)) - 600);
 const coarse = Math.abs(sliderToRadius(radiusToSlider(1800)) - 1800);
 check(fine <= coarse, '小半径刻度更精细（600 m 比 1800 m 更准）');
 check(formatRadius(500) === '500 m' && formatRadius(1000) === '1 km' && formatRadius(1500) === '1.5 km', '半径文本格式化正确');
+
+// 昼夜主题
+const at = (h, m = 0) => new Date(2026, 5, 15, h, m, 0);
+check(isDayTime(at(12)) === true && isDayTime(at(23, 30)) === false, '中午算白天、深夜算夜间');
+check(isDayTime(at(7)) === true && isDayTime(at(6)) === false, '白天时段以 06:30 为界');
+check(isDayTime(at(18, 29)) === true && isDayTime(at(18, 30)) === false, '白天时段以 18:30 为界');
+check(resolveTheme('day', at(23)) === 'day', '手动白天不受时间影响');
+check(resolveTheme('night', at(12)) === 'night', '手动夜间不受时间影响');
+check(resolveTheme('auto', at(12)) === 'day' && resolveTheme('auto', at(23)) === 'night', '自动模式按本地时间切换');
+check(
+  nextMode('auto') === 'day' && nextMode('day') === 'night' && nextMode('night') === 'auto',
+  '模式循环：自动 → 白天 → 夜间 → 自动',
+);
+check(THEME_MODES.length === 3, '共三种模式');
+const toNight = msUntilNextSwitch(at(12)) / 3600000;
+const toDay = msUntilNextSwitch(at(23)) / 3600000;
+check(Math.abs(toNight - (DAY_END_HOUR - 12)) < 0.05, '白天时段算到入夜还有 6.5 小时');
+check(Math.abs(toDay - (24 - 23 + DAY_START_HOUR)) < 0.05, '夜间算到天亮还有 7.5 小时');
+
+// 主题化线路配色
+const relLum = (hex) => {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+    const s = v / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+};
+const sampleColor = model.lines[0]?.color || '#ff6a2b';
+const dayColor = adaptColorForTheme(sampleColor, 'day');
+const nightColor = adaptColorForTheme(sampleColor, 'night');
+check(nightColor === sampleColor, '夜间主题保持原色');
+check(/^#[0-9a-f]{6}$/.test(dayColor), '白天主题输出仍是合法 hex');
+check(relLum(dayColor) < relLum(sampleColor), '白天主题把线路色压暗，浅底上更清楚');
+const hueA = hexToOklch(sampleColor)?.h ?? 0;
+const hueB = hexToOklch(dayColor)?.h ?? 0;
+const hueDiff = Math.min(Math.abs(hueA - hueB), 360 - Math.abs(hueA - hueB));
+check(hueDiff < 2, '白天主题只改明度/彩度，色相不变');
+const contrast = (a, b) => {
+  const l1 = relLum(a);
+  const l2 = relLum(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+};
+check(contrast(dayColor, '#e9e7e2') > 2.8, '白天主题下线路与浅色底图的对比度 > 2.8:1');
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

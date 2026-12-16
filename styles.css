@@ -1,5 +1,8 @@
-/* ============ 设计变量 ============ */
+/* ============ 设计变量（夜间为默认，白天由 [data-theme="day"] 覆盖） ============ */
 :root {
+  color-scheme: dark;
+  --scheme: dark;
+
   --bg: #0c0f14;
   --panel: rgba(16, 20, 27, 0.93);
   --line: rgba(255, 255, 255, 0.075);
@@ -9,11 +12,95 @@
   --faint: #647084;
   --accent: #ff6a2b;
   --accent-soft: rgba(255, 106, 43, 0.14);
+  --accent-hover: rgba(255, 106, 43, 0.2);
+  --accent-line: rgba(255, 106, 43, 0.45);
+  --accent-line-strong: rgba(255, 106, 43, 0.6);
+  --accent-text: #ffb897;
+  --accent-text-strong: #ffd4bf;
+  --accent-glow: rgba(255, 106, 43, 0.22);
+  --on-accent: #1c0c03;
   --danger: #ff6b6b;
+  --danger-soft: rgba(255, 96, 96, 0.09);
+  --danger-line: rgba(255, 99, 99, 0.32);
+  --danger-text: #ffd4d4;
+  --danger-text-strong: #ffb4b4;
+  --danger-text-soft: #f0b6b6;
+
+  /* 半透明叠层的基色：夜间用白、白天用墨，rgba(var(--tint), a) 随主题自动翻转 */
+  --tint: 255, 255, 255;
+
+  --overlay: rgba(10, 13, 18, 0.95);
+  --dot-fill: #ffffff;
+  --dot-stroke: #33415c;
+  --scroll-thumb: rgba(255, 255, 255, 0.16);
+  --focus-ring: rgba(255, 138, 86, 0.85);
+  --thumb-ring: #10141b;
+
+  /* 地图相关（底图隐藏时的背景、地图角标按钮） */
+  --map-bg: #0f141d;
+  --map-off-bg: #131a25;
+  --map-off-grid: rgba(255, 255, 255, 0.028);
+  --map-off-glow: rgba(52, 70, 98, 0.5);
+  --map-btn-bg: rgba(16, 20, 27, 0.92);
+  --map-btn-fg: #eef2f8;
+  --map-btn-border: rgba(255, 255, 255, 0.14);
+
   --font: "Inter", "Segoe UI", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", "Noto Sans SC", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
   --shadow-panel: 0 24px 64px rgba(4, 8, 16, 0.5), 0 2px 8px rgba(4, 8, 16, 0.3);
+  --shadow-ctrl: 0 8px 24px rgba(4, 8, 16, 0.28);
+  --shadow-float: 0 12px 32px rgba(4, 8, 16, 0.45);
+}
+
+/* ============ 白天主题 ============ */
+[data-theme="day"] {
+  color-scheme: light;
+  --scheme: light;
+
+  --bg: #e8edf3;
+  --panel: rgba(255, 255, 255, 0.9);
+  --line: rgba(15, 23, 42, 0.1);
+  --line-strong: rgba(15, 23, 42, 0.18);
+  --text: #16202e;
+  --muted: #56657c;
+  --faint: #8493a8;
+  --accent: #ef5f1d;
+  --accent-soft: rgba(239, 95, 29, 0.12);
+  --accent-hover: rgba(239, 95, 29, 0.18);
+  --accent-line: rgba(239, 95, 29, 0.38);
+  --accent-line-strong: rgba(239, 95, 29, 0.55);
+  --accent-text: #c2410c;
+  --accent-text-strong: #9a3412;
+  --accent-glow: rgba(239, 95, 29, 0.2);
+  --on-accent: #2b0d02;
+  --danger: #d92d20;
+  --danger-soft: rgba(217, 45, 32, 0.08);
+  --danger-line: rgba(217, 45, 32, 0.3);
+  --danger-text: #b42318;
+  --danger-text-strong: #912018;
+  --danger-text-soft: #7a271a;
+
+  --tint: 15, 23, 42;
+
+  --overlay: rgba(255, 255, 255, 0.96);
+  --dot-fill: #ffffff;
+  --dot-stroke: #46567a;
+  --scroll-thumb: rgba(15, 23, 42, 0.2);
+  --focus-ring: rgba(239, 95, 29, 0.85);
+  --thumb-ring: #ffffff;
+
+  --map-bg: #dfe5ea;
+  --map-off-bg: #f1f4f8;
+  --map-off-grid: rgba(15, 23, 42, 0.05);
+  --map-off-glow: rgba(120, 150, 190, 0.3);
+  --map-btn-bg: rgba(255, 255, 255, 0.94);
+  --map-btn-fg: #1e293b;
+  --map-btn-border: rgba(15, 23, 42, 0.1);
+
+  --shadow-panel: 0 24px 64px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --shadow-ctrl: 0 8px 24px rgba(15, 23, 42, 0.16);
+  --shadow-float: 0 12px 32px rgba(15, 23, 42, 0.18);
 }
 
 * {
@@ -46,7 +133,7 @@ select {
 button:focus-visible,
 select:focus-visible,
 a:focus-visible {
-  outline: 2px solid rgba(255, 138, 86, 0.85);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -58,16 +145,16 @@ a:focus-visible {
 #map {
   position: fixed;
   inset: 0;
-  background: #dfe5ea;
+  background: var(--map-bg);
 }
 
 /* 底图隐藏：不再是死黑，换成贴近主题的深蓝灰 + 极淡网格，像一张线路图 */
 #map.basemap-off {
-  background-color: #131a25;
+  background-color: var(--map-off-bg);
   background-image:
-    radial-gradient(120% 90% at 50% 35%, rgba(52, 70, 98, 0.5), rgba(0, 0, 0, 0) 68%),
-    linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+    radial-gradient(120% 90% at 50% 35%, var(--map-off-glow), rgba(0, 0, 0, 0) 68%),
+    linear-gradient(var(--map-off-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--map-off-grid) 1px, transparent 1px);
   background-size: 100% 100%, 56px 56px, 56px 56px;
   background-position: 0 0, 0 0, 0 0;
 }
@@ -83,12 +170,12 @@ a:focus-visible {
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--map-btn-border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.92);
-  color: #1e293b;
+  background: var(--map-btn-bg);
+  color: var(--map-btn-fg);
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(4, 8, 16, 0.28);
+  box-shadow: var(--shadow-ctrl);
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
@@ -98,30 +185,18 @@ a:focus-visible {
 }
 
 .nb-basemap-btn:hover {
-  background: #ffffff;
+  filter: brightness(1.08);
 }
 
 .nb-basemap-btn.is-off {
-  background: rgba(16, 20, 27, 0.92);
-  color: #ffb897;
-  border-color: rgba(255, 106, 43, 0.5);
-}
-
-#map.basemap-off .nb-basemap-btn {
-  background: rgba(16, 20, 27, 0.92);
-  color: #eef2f8;
-  border-color: rgba(255, 255, 255, 0.14);
-}
-
-#map.basemap-off .nb-basemap-btn.is-off {
-  color: #ffb897;
-  border-color: rgba(255, 106, 43, 0.5);
+  color: var(--accent-text);
+  border-color: var(--accent-line-strong);
 }
 
 /* 面板里的底图开关：底图已隐藏时改成“虚线 + 灰调”，和开启时的橙色高亮区分开 */
 .btn.is-off {
-  background: rgba(255, 255, 255, 0.03);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(var(--tint), 0.03);
+  border-color: rgba(var(--tint), 0.18);
   border-style: dashed;
   color: var(--muted);
 }
@@ -129,7 +204,7 @@ a:focus-visible {
 .maplibregl-ctrl-group {
   border-radius: 12px !important;
   overflow: hidden;
-  box-shadow: 0 8px 24px rgba(4, 8, 16, 0.28) !important;
+  box-shadow: var(--shadow-ctrl) !important;
   border: 1px solid rgba(15, 23, 42, 0.06);
 }
 
@@ -142,6 +217,7 @@ a:focus-visible {
   border-top: 1px solid rgba(15, 23, 42, 0.08);
 }
 
+/* 地图自带的比例尺 / 版权条保持浅色（属于地图 UI，两种主题都一样） */
 .maplibregl-ctrl-scale {
   border: 1px solid rgba(15, 23, 42, 0.55) !important;
   border-top: none !important;
@@ -149,7 +225,7 @@ a:focus-visible {
   font-family: var(--font) !important;
   font-size: 10.5px !important;
   border-radius: 0 0 4px 4px;
-  background: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.72);
   margin-bottom: 6px;
 }
 
@@ -161,7 +237,7 @@ a:focus-visible {
   font-family: var(--font) !important;
   font-size: 10.5px !important;
   border-radius: 8px !important;
-  background: rgba(255, 255, 255, 0.72) !important;
+  background: rgba(255, 255, 255, 0.78) !important;
   color: #334155 !important;
   backdrop-filter: blur(6px);
 }
@@ -209,14 +285,14 @@ a:focus-visible {
 
 .btn-install {
   flex: none;
-  color: #ffb897;
-  border-color: rgba(255, 106, 43, 0.45);
+  color: var(--accent-text);
+  border-color: var(--accent-line);
   background: var(--accent-soft);
 }
 
 .btn-install:hover {
-  background: rgba(255, 106, 43, 0.2);
-  border-color: rgba(255, 106, 43, 0.65);
+  background: var(--accent-hover);
+  border-color: var(--accent-line-strong);
 }
 
 .brand {
@@ -232,9 +308,9 @@ a:focus-visible {
   display: grid;
   place-items: center;
   border-radius: 13px;
-  color: #1a0c04;
+  color: var(--on-accent);
   background: linear-gradient(145deg, #ffa25c 0%, #ff6a2b 55%, #f04e14 100%);
-  box-shadow: 0 8px 20px rgba(255, 106, 43, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  box-shadow: 0 8px 20px var(--accent-line), inset 0 1px 0 rgba(var(--tint), 0.4);
 }
 
 .brand-mark svg {
@@ -274,8 +350,13 @@ a:focus-visible {
 
 .controls .row {
   display: flex;
-  gap: 8px;
+  gap: 7px;
   align-items: flex-end;
+}
+
+/* 窄屏放不下完整按钮文案时换成短标签（定位 / 选点） */
+.lbl-mini {
+  display: none;
 }
 
 .btn {
@@ -283,7 +364,7 @@ a:focus-visible {
   padding: 0 12px;
   border-radius: 11px;
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.055);
+  background: rgba(var(--tint), 0.055);
   color: var(--text);
   font-size: 13px;
   font-weight: 550;
@@ -304,7 +385,7 @@ a:focus-visible {
 }
 
 .btn:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(var(--tint), 0.1);
   border-color: var(--line-strong);
 }
 
@@ -314,16 +395,16 @@ a:focus-visible {
 
 .btn-accent {
   background: linear-gradient(180deg, #ff7f42 0%, #ff6422 100%);
-  border-color: rgba(255, 255, 255, 0.16);
-  color: #1c0c03;
+  border-color: rgba(var(--tint), 0.16);
+  color: var(--on-accent);
   font-weight: 650;
   flex: 1;
-  box-shadow: 0 6px 18px rgba(255, 106, 43, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: 0 6px 18px rgba(255, 106, 43, 0.28), inset 0 1px 0 rgba(var(--tint), 0.35);
 }
 
 .btn-accent:hover {
   background: linear-gradient(180deg, #ff8d55 0%, #ff6f30 100%);
-  border-color: rgba(255, 255, 255, 0.22);
+  border-color: rgba(var(--tint), 0.22);
 }
 
 .btn-accent[disabled] {
@@ -333,8 +414,8 @@ a:focus-visible {
 
 .btn[aria-pressed="true"] {
   background: var(--accent-soft);
-  border-color: rgba(255, 106, 43, 0.6);
-  color: #ffb897;
+  border-color: var(--accent-line-strong);
+  color: var(--accent-text);
 }
 
 .btn:disabled {
@@ -387,12 +468,12 @@ a:focus-visible {
   padding: 0 8px;
   border-radius: 8px;
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.055);
+  background: rgba(var(--tint), 0.055);
   color: var(--text);
   font-size: 13px;
   font-weight: 650;
   text-align: right;
-  color-scheme: dark;
+  color-scheme: var(--scheme);
   -moz-appearance: textfield;
 }
 
@@ -403,7 +484,7 @@ a:focus-visible {
 }
 
 .radius-value input:focus {
-  border-color: rgba(255, 138, 86, 0.7);
+  border-color: var(--focus-ring);
   outline: none;
 }
 
@@ -428,15 +509,15 @@ a:focus-visible {
   background: linear-gradient(
     90deg,
     rgba(255, 106, 43, 0.75) 0%,
-    rgba(255, 106, 43, 0.45) var(--fill, 50%),
-    rgba(255, 255, 255, 0.1) var(--fill, 50%)
+    var(--accent-line) var(--fill, 50%),
+    rgba(var(--tint), 0.1) var(--fill, 50%)
   );
 }
 
 .radius-range::-moz-range-track {
   height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(var(--tint), 0.1);
 }
 
 .radius-range::-moz-range-progress {
@@ -453,7 +534,7 @@ a:focus-visible {
   margin-top: -6px;
   border-radius: 50%;
   background: #ff7f42;
-  border: 2px solid #10141b;
+  border: 2px solid var(--thumb-ring);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
@@ -462,7 +543,7 @@ a:focus-visible {
   height: 16px;
   border-radius: 50%;
   background: #ff7f42;
-  border: 2px solid #10141b;
+  border: 2px solid var(--thumb-ring);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
@@ -504,7 +585,7 @@ a:focus-visible {
   gap: 10px;
   align-items: flex-start;
   padding: 11px 12px;
-  background: rgba(255, 255, 255, 0.045);
+  background: rgba(var(--tint), 0.045);
   border: 1px solid var(--line);
 }
 
@@ -551,7 +632,7 @@ a:focus-visible {
   flex: none;
   margin-top: 2px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.16);
+  border: 2px solid rgba(var(--tint), 0.16);
   border-top-color: var(--accent);
   animation: spin 0.8s linear infinite;
 }
@@ -564,14 +645,14 @@ a:focus-visible {
 
 .notice.error {
   padding: 12px;
-  background: rgba(255, 96, 96, 0.09);
-  border: 1px solid rgba(255, 99, 99, 0.32);
-  color: #ffd4d4;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger-text);
 }
 
 .notice.error b {
   display: block;
-  color: #ffb4b4;
+  color: var(--danger-text-strong);
   font-size: 13px;
   margin-bottom: 3px;
 }
@@ -579,7 +660,7 @@ a:focus-visible {
 .notice.error p {
   margin: 0;
   font-size: 11.5px;
-  color: #f0b6b6;
+  color: var(--danger-text-soft);
   word-break: break-word;
   display: -webkit-box;
   -webkit-line-clamp: 4;
@@ -612,7 +693,7 @@ a:focus-visible {
 .stat {
   padding: 9px 11px 8px;
   border-radius: 13px;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--tint), 0.04);
   border: 1px solid var(--line);
   min-width: 0;
 }
@@ -637,7 +718,7 @@ a:focus-visible {
 }
 
 .stat.is-accent b {
-  color: #ffb38e;
+  color: var(--accent-text);
 }
 
 .stat.is-zero b {
@@ -684,14 +765,14 @@ a:focus-visible {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--tint), 0.08);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
 .tabs button.on .count {
   background: var(--accent-soft);
-  color: #ffb897;
+  color: var(--accent-text);
 }
 
 /* ---- 列表 ---- */
@@ -705,7 +786,7 @@ a:focus-visible {
   flex-direction: column;
   gap: 6px;
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  scrollbar-color: rgba(var(--tint), 0.16) transparent;
 }
 
 .list::-webkit-scrollbar {
@@ -713,7 +794,7 @@ a:focus-visible {
 }
 
 .list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(var(--tint), 0.14);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
@@ -728,17 +809,17 @@ a:focus-visible {
   flex: none;
   border-radius: 13px;
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.032);
+  background: rgba(var(--tint), 0.032);
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .line:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(var(--tint), 0.06);
 }
 
 .line.is-selected {
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(var(--tint), 0.07);
+  border-color: rgba(var(--tint), 0.16);
 }
 
 .line-head {
@@ -851,7 +932,7 @@ a:focus-visible {
 
 .detail-link {
   font-size: 11.5px;
-  color: #ffb08a;
+  color: var(--accent-text);
   text-decoration: none;
   align-self: flex-start;
 }
@@ -874,7 +955,7 @@ a:focus-visible {
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(var(--tint), 0.05);
   color: var(--text);
   font-size: 12px;
   line-height: 1.35;
@@ -883,7 +964,7 @@ a:focus-visible {
 }
 
 .stop-chip:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(var(--tint), 0.1);
   border-color: var(--line-strong);
 }
 
@@ -895,7 +976,7 @@ a:focus-visible {
 
 .stop-chip .to-you {
   font-size: 10px;
-  color: #ffb08a;
+  color: var(--accent-text);
 }
 
 /* 站点行 */
@@ -908,7 +989,7 @@ a:focus-visible {
   padding: 9px 10px;
   border-radius: 13px;
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.032);
+  background: rgba(var(--tint), 0.032);
   color: inherit;
   font: inherit;
   text-align: left;
@@ -917,12 +998,12 @@ a:focus-visible {
 }
 
 .stop:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(var(--tint), 0.06);
 }
 
 .stop.is-selected {
   background: var(--accent-soft);
-  border-color: rgba(255, 106, 43, 0.45);
+  border-color: var(--accent-line);
 }
 
 .stop-dot {
@@ -931,13 +1012,13 @@ a:focus-visible {
   height: 10px;
   margin: 4px 2px 0 2px;
   border-radius: 50%;
-  background: #fff;
-  border: 2px solid #33415c;
+  background: var(--dot-fill);
+  border: 2px solid var(--dot-stroke);
 }
 
 .stop.is-selected .stop-dot {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(255, 106, 43, 0.22);
+  box-shadow: 0 0 0 3px var(--accent-glow);
 }
 
 .stop-main {
@@ -999,22 +1080,22 @@ a:focus-visible {
   padding: 9px 12px;
   border-radius: 12px;
   background: var(--accent-soft);
-  border: 1px solid rgba(255, 106, 43, 0.32);
+  border: 1px solid var(--accent-line);
   font-size: 12px;
-  color: #ffd4bf;
+  color: var(--accent-text-strong);
   line-height: 1.45;
 }
 
 .radar-banner b {
-  color: #fff;
+  color: var(--text);
   font-weight: 650;
 }
 
 .radar-banner .link-btn {
   flex: none;
-  border: 1px solid rgba(255, 106, 43, 0.45);
+  border: 1px solid var(--accent-line);
   background: transparent;
-  color: #ffc4a6;
+  color: var(--accent-text);
   font-size: 11.5px;
   padding: 3px 9px;
   border-radius: 8px;
@@ -1022,7 +1103,7 @@ a:focus-visible {
 }
 
 .radar-banner .link-btn:hover {
-  background: rgba(255, 106, 43, 0.18);
+  background: var(--accent-hover);
 }
 
 /* 空状态 */
@@ -1044,7 +1125,7 @@ a:focus-visible {
   display: grid;
   place-items: center;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(var(--tint), 0.05);
   color: var(--faint);
   margin-bottom: 2px;
 }
@@ -1071,7 +1152,7 @@ a:focus-visible {
 .sk-row {
   height: 52px;
   border-radius: 13px;
-  background: linear-gradient(100deg, rgba(255, 255, 255, 0.035) 30%, rgba(255, 255, 255, 0.085) 50%, rgba(255, 255, 255, 0.035) 70%);
+  background: linear-gradient(100deg, rgba(var(--tint), 0.035) 30%, rgba(var(--tint), 0.085) 50%, rgba(var(--tint), 0.035) 70%);
   background-size: 220% 100%;
   animation: shimmer 1.3s ease infinite;
 }
@@ -1099,7 +1180,7 @@ a:focus-visible {
 }
 
 .foot a {
-  color: #9db0c9;
+  color: var(--muted);
   text-decoration: none;
 }
 
@@ -1118,9 +1199,9 @@ a:focus-visible {
   max-width: 300px;
   padding: 7px 10px 8px;
   border-radius: 11px;
-  background: rgba(10, 13, 18, 0.95);
+  background: var(--overlay);
   border: 1px solid var(--line-strong);
-  box-shadow: 0 12px 32px rgba(4, 8, 16, 0.45);
+  box-shadow: var(--shadow-float);
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
@@ -1154,8 +1235,8 @@ a:focus-visible {
 
 .tip.stop-tip .tip-dot {
   border-radius: 50%;
-  background: #fff !important;
-  border: 2px solid #33415c;
+  background: var(--dot-fill) !important;
+  border: 2px solid var(--dot-stroke);
 }
 
 /* ============ Toast ============ */
@@ -1168,9 +1249,9 @@ a:focus-visible {
   max-width: min(78vw, 520px);
   padding: 9px 15px;
   border-radius: 12px;
-  background: rgba(10, 13, 18, 0.95);
+  background: var(--overlay);
   border: 1px solid var(--line-strong);
-  box-shadow: 0 14px 36px rgba(4, 8, 16, 0.45);
+  box-shadow: var(--shadow-float);
   color: var(--text);
   font-size: 12.5px;
   line-height: 1.45;
@@ -1179,8 +1260,8 @@ a:focus-visible {
 }
 
 .toast.error {
-  border-color: rgba(255, 99, 99, 0.45);
-  color: #ffd4d4;
+  border-color: var(--danger-line);
+  color: var(--danger-text);
 }
 
 @keyframes toast-in {
@@ -1240,7 +1321,7 @@ a:focus-visible {
     height: 4px;
     margin-left: -20px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.22);
+    background: rgba(var(--tint), 0.22);
   }
 
   .sheet-summary {
@@ -1298,13 +1379,13 @@ a:focus-visible {
 
   #panel.is-collapsed .sheet-action {
     flex: none;
-    color: #ffb897;
+    color: var(--accent-text);
     font-weight: 600;
   }
 
   #panel.is-collapsed .sheet-chevron {
     transform: rotate(180deg);
-    color: #ffb897;
+    color: var(--accent-text);
   }
 
   .head {
@@ -1485,6 +1566,17 @@ a:focus-visible {
     text-overflow: ellipsis;
   }
 
+}
+
+/* 手机竖屏：控制区一行放不下 5 个按钮，按钮文案换成短标签 */
+@media (max-width: 560px) {
+  .lbl-full {
+    display: none;
+  }
+
+  .lbl-mini {
+    display: inline;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

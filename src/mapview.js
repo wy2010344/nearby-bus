@@ -9,14 +9,21 @@
  */
 import * as maplibregl from '../vendor/maplibre-gl.mjs';
 import { bundleModel } from './bundling.js';
+import { adaptColorForTheme } from './colors.js';
 
-const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 const ACCENT = '#ff6a2b';
 
-// 底图兜底：OpenFreeMap 拉不到时依次退到 CARTO 浅色栅格、OSM 标准栅格
+// 底图样式：白天用浅色（Positron），夜间用深色（Dark）
+const STYLE_URLS = {
+  day: 'https://tiles.openfreemap.org/styles/positron',
+  night: 'https://tiles.openfreemap.org/styles/dark',
+};
+
+// 底图兜底：OpenFreeMap 拉不到时依次退到 CARTO 栅格、OSM 标准栅格
 const RASTER_FALLBACKS = [
   {
     name: 'carto-light',
+    themes: ['day'],
     style: {
       version: 8,
       sources: {
@@ -40,7 +47,33 @@ const RASTER_FALLBACKS = [
     },
   },
   {
+    name: 'carto-dark',
+    themes: ['night'],
+    style: {
+      version: 8,
+      sources: {
+        base: {
+          type: 'raster',
+          tiles: [
+            'https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
+            'https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
+            'https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png',
+          ],
+          tileSize: 256,
+          maxzoom: 20,
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+        },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#0b0f16' } },
+        { id: 'base', type: 'raster', source: 'base' },
+      ],
+    },
+  },
+  {
     name: 'osm',
+    themes: ['day', 'night'],
     style: {
       version: 8,
       sources: {
@@ -150,6 +183,7 @@ function clampPadding(pad) {
  * }} handlers
  */
 export function createMapView(container, handlers = {}) {
+  const initialTheme = document.documentElement?.dataset?.theme === 'day' ? 'day' : 'night';
   const state = {
     scene: null,
     model: null,
@@ -160,6 +194,7 @@ export function createMapView(container, handlers = {}) {
     bakedZoom: NaN, // renderSegments 是按这个缩放级别烘焙的像素→米换算
     basemapVisible: true, // 底图是否显示
     baseVis: new Map(), // 隐藏底图前各图层原本的 visibility / 背景色，展开时还原
+    theme: initialTheme, // 当前主题：白天 / 夜间
   };
   let styleReady = false;
   let fallbackIndex = 0;
@@ -167,7 +202,7 @@ export function createMapView(container, handlers = {}) {
 
   const map = new maplibregl.Map({
     container,
-    style: STYLE_URL,
+    style: STYLE_URLS[state.theme],
     center: [102.713, 25.0365],
     zoom: 14.4,
     minZoom: 3,
@@ -240,11 +275,74 @@ export function createMapView(container, handlers = {}) {
   );
   updateBasemapButton();
 
+  /* ---------------- 昼夜主题 ---------------- */
+
+  /**
+   * 主题相关的绘制配色。
+   * 白天底图偏亮，线路描边改成深色（白色描边在浅底上看不出来，并排线路会糊在一起）；
+   * 夜间底图偏暗，继续用白色描边，线与线之间才分得开。
+   */
+  function themePaint() {
+    const day = state.theme === 'day';
+    return {
+      casing: day ? '#16243d' : '#ffffff',
+      selCasing: day ? '#16243d' : '#ffffff',
+      centerRing: day ? '#16243d' : '#ffffff',
+    };
+  }
+
+  /** 主题切换后把配色重新刷到已有图层上 */
+  function applyThemePaint() {
+    const p = themePaint();
+    const set = (id, prop, value) => {
+      if (map.getLayer?.(id)) map.setPaintProperty(id, prop, value);
+    };
+    set('sel-casing', 'line-color', p.selCasing);
+    set('center-dot', 'circle-stroke-color', p.centerRing);
+    for (const e of state.entries) set(e.casId, 'line-color', p.casing);
+  }
+
+  /** 换底图样式（保留当前视角与数据） */
+  function switchBasemapStyle() {
+    const url = STYLE_URLS[state.theme];
+    if (!url) return;
+    styleReady = false;
+    fallbackIndex = 0;
+    try {
+      map.setStyle(url);
+    } catch (err) {
+      console.warn('[map] 切换主题底图失败', err);
+      styleReady = true;
+      return;
+    }
+    clearTimeout(fallbackTimer);
+    fallbackTimer = window.setTimeout(() => {
+      if (!styleReady) tryFallback();
+    }, 9000);
+  }
+
+  /** 切换昼夜主题：底图、描边、线路配色一起换 */
+  function setTheme(theme) {
+    const t = theme === 'day' ? 'day' : 'night';
+    if (state.theme === t) return;
+    state.theme = t;
+    applyThemePaint();
+    refreshBundleData(); // 线路颜色按主题微调后重刷
+    switchBasemapStyle();
+  }
+
+  // 主题控制器（theme.js）派发的全局事件
+  document.addEventListener('themechange', (e) => {
+    const resolved = e?.detail?.resolved;
+    if (resolved) setTheme(resolved);
+  });
+
   /* ---------------- 底图兜底 ---------------- */
 
   function tryFallback() {
-    if (fallbackIndex >= RASTER_FALLBACKS.length) return;
-    const fb = RASTER_FALLBACKS[fallbackIndex++];
+    const list = RASTER_FALLBACKS.filter((f) => f.themes.includes(state.theme));
+    if (fallbackIndex >= list.length) return;
+    const fb = list[fallbackIndex++];
     console.warn(`[map] 底图样式不可用，切换到兜底底图：${fb.name}`);
     styleReady = false;
     try {
@@ -265,10 +363,11 @@ export function createMapView(container, handlers = {}) {
     maybeRebake();
     ensureOverlay();
     syncBundleLayers();
+    applyThemePaint();
     pushScene();
     pushStops();
     applySelection();
-    // 换底图样式（兜底切换）后要重新按当前开关状态处理一次
+    // 换底图样式（兜底切换 / 主题切换）后要重新按当前开关状态处理一次
     state.baseVis.clear();
     applyBasemapVisibility();
     updateBasemapButton();
@@ -344,7 +443,7 @@ export function createMapView(container, handlers = {}) {
       type: 'line',
       source: 'route-sel',
       layout: LINE_LAYOUT,
-      paint: { 'line-color': '#ffffff', 'line-opacity': 0.96, 'line-width': C_SEL },
+      paint: { 'line-color': themePaint().selCasing, 'line-opacity': 0.96, 'line-width': C_SEL },
     });
     addLayer({
       id: 'sel-line',
@@ -403,7 +502,7 @@ export function createMapView(container, handlers = {}) {
       paint: {
         'circle-radius': 5.5,
         'circle-color': ACCENT,
-        'circle-stroke-color': '#ffffff',
+        'circle-stroke-color': themePaint().centerRing,
         'circle-stroke-width': 2,
       },
     });
@@ -415,9 +514,11 @@ export function createMapView(container, handlers = {}) {
   const lineRenderSegments = (line) => (Array.isArray(line.renderSegments) ? line.renderSegments : line.segments);
 
   function lineFeatures(line) {
+    // 浅色底图上同一套配色要压暗一点才看得清（colors.js 里按主题微调）
+    const color = adaptColorForTheme(line.color, state.theme);
     return lineRenderSegments(line).map((seg) => ({
       type: 'Feature',
-      properties: { lineKey: line.key, color: line.color },
+      properties: { lineKey: line.key, color },
       geometry: { type: 'LineString', coordinates: seg },
     }));
   }
@@ -451,7 +552,7 @@ export function createMapView(container, handlers = {}) {
           source: srcId,
           layout: LINE_LAYOUT,
           paint: {
-            'line-color': '#ffffff',
+            'line-color': themePaint().casing,
             'line-opacity': 0.86,
             'line-width': C_BUNDLE,
           },
@@ -837,6 +938,8 @@ export function createMapView(container, handlers = {}) {
     getBakedZoom: () => state.bakedZoom,
     setBasemapVisible,
     isBasemapVisible: () => state.basemapVisible,
+    setTheme,
+    getTheme: () => state.theme,
 
     /** 切换查询中心/半径：更新圆与中心点，清掉旧线路并飞到新范围 */
     setScene(scene, { animate = true } = {}) {

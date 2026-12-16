@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>附近公交线网 · 半径内的站点与经过线路</title>
   <meta name="description" content="进入即定位到当前位置，用可精确调节的半径看清附近所有公交站、经过的线路与走向，每条线路用不重复的颜色并排绘制，还能一键隐藏底图只看线网。可安装到手机桌面，离线也能看已下载的城市。" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#0c0f14" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -52,17 +52,22 @@
       <div class="row">
         <button id="btn-locate" class="btn btn-accent" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3.2M12 18.3v3.2M2.5 12h3.2M18.3 12h3.2"/><circle cx="12" cy="12" r="7.2"/></svg>
-          <span>使用我的位置</span>
+          <span class="lbl-full">使用我的位置</span>
+          <span class="lbl-mini">定位</span>
         </button>
         <button id="btn-pick" class="btn" type="button" aria-pressed="false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-6.5-5.6-6.5-10.2a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.6" r="2.2"/></svg>
-          <span>地图选点</span>
+          <span class="lbl-full">地图选点</span>
+          <span class="lbl-mini">选点</span>
         </button>
         <button id="btn-refresh" class="btn btn-icon" type="button" title="更新数据：城市范围内重新下载全市公交，范围外重新查询当前位置" aria-label="更新数据">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20.5 3.5v5h-5"/></svg>
         </button>
         <button id="btn-basemap" class="btn btn-icon" type="button" aria-pressed="true" title="隐藏底图，只看线路" aria-label="隐藏底图，只看线路">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/></svg>
+        </button>
+        <button id="btn-theme" class="btn btn-icon" type="button" title="主题：自动" aria-label="主题：自动">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg>
         </button>
       </div>
       <div class="radius-ctl">

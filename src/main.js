@@ -7,7 +7,7 @@
 import { queryOverpass, queryCityOverpass } from './overpass.js';
 import { findCity } from './cities.js';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.js';
-import { assignColors } from './colors.js';
+import { assignColors, adaptColorForTheme } from './colors.js';
 import { assignOffsets } from './offsets.js';
 import {
   clampRadius,
@@ -21,6 +21,7 @@ import {
 } from './radius.js';
 import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
 import { createMapView, BASEMAP_ICONS } from './mapview.js';
+import { createThemeController } from './theme.js';
 import { initPWA } from './pwa.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -33,6 +34,9 @@ const ICONS = {
   bus: '<rect x="5" y="3.5" width="14" height="14" rx="3"/><path d="M5 10.5h14"/><circle cx="8.5" cy="20" r="1.3"/><circle cx="15.5" cy="20" r="1.3"/><path d="M8.2 14h.01M15.8 14h.01"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   warn: '<path d="M12 4 3.5 19h17z"/><path d="M12 10v4.2M12 16.8h.01"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.2 5.2l1.4 1.4M17.4 17.4l1.4 1.4M18.8 5.2l-1.4 1.4M6.6 17.4l-1.4 1.4"/>',
+  moon: '<path d="M20 14.2A8.2 8.2 0 0 1 9.8 4 8.5 8.5 0 1 0 20 14.2z"/>',
+  half: '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/>',
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -114,6 +118,7 @@ const els = {
   btnPick: $('btn-pick'),
   btnRefresh: $('btn-refresh'),
   btnBasemap: $('btn-basemap'),
+  btnTheme: $('btn-theme'),
   btnSheet: $('btn-sheet'),
   sheetSummary: $('sheet-summary'),
   sheetAction: $('sheet-action'),
@@ -332,9 +337,53 @@ const state = {
   pickMode: false,
   locating: false,
   basemapVisible: true, // 底图是否显示（只画线网时可关掉，避免底图干扰）
+  theme: 'night', // 当前生效的主题：白天 / 夜间
+  themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
 };
 
 let querySeq = 0;
+
+/* ---------------- 昼夜主题 ---------------- */
+
+// 主题控制器：自动模式按本地时间切换昼夜，手动模式固定一种。
+// 必须在建地图之前创建——地图创建时会读 <html data-theme> 决定用哪套底图。
+const THEME_MODE_LABEL = {
+  auto: '自动（按本地时间）',
+  day: '白天',
+  night: '夜间',
+};
+
+const themeController = createThemeController({
+  onChange: (resolved, mode) => {
+    state.theme = resolved;
+    state.themeMode = mode;
+    renderThemeButton();
+    // 列表里的线路色块跟地图上的颜色保持一致，主题换了要重画
+    renderList();
+  },
+});
+
+function renderThemeButton() {
+  const b = els.btnTheme;
+  if (!b) return;
+  const mode = state.themeMode;
+  const resolved = state.theme;
+  const label =
+    mode === 'auto'
+      ? `主题：自动 · 当前${resolved === 'day' ? '白天' : '夜间'}`
+      : `主题：${THEME_MODE_LABEL[mode]}`;
+  b.title = label;
+  b.setAttribute('aria-label', label);
+  b.dataset.mode = mode;
+  b.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${
+    ICONS[mode === 'auto' ? 'half' : resolved === 'day' ? 'sun' : 'moon']
+  }</svg>`;
+}
+
+/** 线路在当前主题下的显示色：白天浅底图上压暗一点才看得清 */
+function displayColor(line) {
+  return adaptColorForTheme(line.color, state.theme);
+}
 
 /* ---------------- 地图 ---------------- */
 
@@ -363,7 +412,7 @@ const mapView = createMapView(els.map, {
   },
 });
 // 调试句柄：控制台可用 __nearbyBus.mapView / __nearbyBus.state 检查状态
-window.__nearbyBus = { mapView, get state() { return state; } };
+window.__nearbyBus = { mapView, theme: themeController, get state() { return state; } };
 
 function hideTip() {
   els.tip.hidden = true;
@@ -423,7 +472,7 @@ function handleHover(hit) {
       const sub = `${lineSubtitle(line)}${line.displayStopKeys.length ? ` · 半径内 ${line.displayStopKeys.length} 站` : ''}`;
       els.tip.className = 'tip';
       els.tip.replaceChildren(
-        h('span', { class: 'tip-dot', style: { background: line.color } }),
+        h('span', { class: 'tip-dot', style: { background: displayColor(line) } }),
         h('div', { class: 'tip-main' }, h('b', {}, line.title), h('small', {}, sub)),
       );
     }
@@ -1100,6 +1149,11 @@ function renderLinesTab() {
   const frag = document.createDocumentFragment();
   for (const line of model.lines) {
     const selected = state.selectedLine === line.key;
+    const c = displayColor(line);
+    // 夜间面板是深色，线路号用提亮的字；白天面板是浅色，直接用压暗后的本色
+    const badgeText = state.theme === 'day' ? c : lighten(c, 0.3);
+    const badgeBg = state.theme === 'day' ? '1f' : '30';
+    const badgeEdge = state.theme === 'day' ? '3d' : '66';
     frag.append(
       h(
         'article',
@@ -1112,15 +1166,15 @@ function renderLinesTab() {
             'aria-expanded': selected ? 'true' : 'false',
             onClick: () => selectLine(line.key),
           },
-          h('span', { class: 'line-swatch', style: { background: line.color } }),
+          h('span', { class: 'line-swatch', style: { background: c } }),
           h(
             'span',
             {
               class: 'line-badge',
               style: {
-                background: tint(line.color, '30'),
-                color: lighten(line.color, 0.3),
-                boxShadow: `inset 0 0 0 1px ${tint(line.color, '66')}`,
+                background: tint(c, badgeBg),
+                color: badgeText,
+                boxShadow: `inset 0 0 0 1px ${tint(c, badgeEdge)}`,
               },
             },
             line.badge,
@@ -1191,14 +1245,15 @@ function renderStopsTab() {
             st.lines.map((k) => {
               const l = state.lineByKey.get(k);
               if (!l) return null;
+              const c = displayColor(l);
               return h(
                 'span',
                 {
                   class: 'mini-badge',
                   style: {
-                    background: tint(l.color, '30'),
-                    color: lighten(l.color, 0.36),
-                    boxShadow: `inset 0 0 0 1px ${tint(l.color, '59')}`,
+                    background: tint(c, state.theme === 'day' ? '1f' : '30'),
+                    color: state.theme === 'day' ? c : lighten(c, 0.36),
+                    boxShadow: `inset 0 0 0 1px ${tint(c, state.theme === 'day' ? '3d' : '59')}`,
                   },
                 },
                 l.badge,
@@ -1304,6 +1359,11 @@ function bindEvents() {
 
   els.btnBasemap.addEventListener('click', () => {
     setBasemapVisible(!state.basemapVisible);
+  });
+
+  // 主题：自动 → 白天 → 夜间 循环
+  els.btnTheme?.addEventListener('click', () => {
+    themeController.cycle();
   });
 
   // 滑块：拖动时实时改半径圆与读数，停下后再刷新数据
