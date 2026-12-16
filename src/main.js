@@ -26,6 +26,7 @@ import { initPWA } from './pwa.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_RADIUS = R_DEFAULT;
+const ALONG_STOP_LIMIT = 40; // 线路详情里最多列出多少个沿途站点
 
 const ICONS = {
   route:
@@ -546,6 +547,16 @@ function applyRaw(raw, source) {
   state.selectedStop = null;
 
   mapView.setModel(model, { fit: false });
+  // 跳到半径外的站点后重搜：结果回来后自动选中那个站
+  if (pendingStopKey) {
+    const st = state.stopByKey.get(pendingStopKey);
+    if (st) {
+      state.selectedStop = st.key;
+      state.tab = 'stops';
+    }
+    pendingStopKey = null;
+    mapView.setSelection({ lineKey: null, stopKey: state.selectedStop });
+  }
   renderAll();
 }
 
@@ -685,6 +696,7 @@ async function runCityScene(city, seq, force) {
       return;
     }
     state.error = { message: err?.message || String(err), kind: 'city' };
+    pendingStopKey = null;
     renderAll();
   }
 }
@@ -748,6 +760,7 @@ async function runPointScene(seq, force) {
       return;
     }
     state.error = { message: err?.message || String(err) };
+    pendingStopKey = null;
     renderAll();
   }
 }
@@ -768,6 +781,7 @@ const sel = (key) => (window.CSS?.escape ? CSS.escape(key) : String(key).replace
 
 function selectLine(key) {
   if (!state.model || state.loading) return;
+  pendingStopKey = null;
   state.selectedLine = state.selectedLine === key ? null : key;
   state.selectedStop = null;
   state.tab = 'lines';
@@ -778,6 +792,7 @@ function selectLine(key) {
 
 function selectStop(key) {
   if (!state.model || state.loading) return;
+  pendingStopKey = null;
   state.selectedStop = state.selectedStop === key ? null : key;
   state.selectedLine = null;
   if (state.selectedStop) state.tab = 'stops';
@@ -787,11 +802,36 @@ function selectStop(key) {
 }
 
 function clearSelection() {
+  pendingStopKey = null;
   if (!state.selectedLine && !state.selectedStop) return;
   state.selectedLine = null;
   state.selectedStop = null;
   mapView.setSelection({ lineKey: null, stopKey: null });
   renderAll();
+}
+
+/* ---------------- 沿途站点：跳过去并按当前半径重搜 ---------------- */
+
+// 重新搜索完成后要选中的站点（沿路线的站，可能在原半径之外）
+let pendingStopKey = null;
+
+/**
+ * 点线路详情里的沿途站点：
+ *   - 半径内的站：直接选中（列出经过它的线路）
+ *   - 半径外的站：把中心移到该站，沿用当前半径重新查询，加载完自动选中它
+ */
+function onAlongStopClick(st) {
+  if (!st) return;
+  if (st.inRadius) {
+    selectStop(st.key);
+    return;
+  }
+  state.center = { lat: st.lat, lon: st.lon };
+  pendingStopKey = st.key;
+  toast(
+    `正在按当前半径（${formatRadius(state.radius)}）搜索「${st.name || '该站'}」附近的线路…`,
+  );
+  runQuery();
 }
 
 function setPickMode(on, { keepSheet = false } = {}) {
@@ -825,6 +865,29 @@ function toast(msg, kind = 'info', ms = 3600) {
   toastTimer = window.setTimeout(() => {
     els.toast.hidden = true;
   }, ms);
+}
+
+/* ---------------- 更新数据：二次确认 ---------------- */
+
+// 更新全市数据要下载十几 MB，误触一次能把界面卡住几十秒，
+// 所以按钮挪到页脚，并要求「点一次进入待确认，再点一次才真的执行」。
+const REFRESH_CONFIRM_MS = 4000;
+let refreshArmed = false;
+let refreshTimer = 0;
+
+function setRefreshArmed(on) {
+  refreshArmed = !!on;
+  clearTimeout(refreshTimer);
+  refreshTimer = 0;
+  const b = els.btnRefresh;
+  if (!b) return;
+  b.classList.toggle('is-armed', refreshArmed);
+  b.setAttribute('aria-pressed', refreshArmed ? 'true' : 'false');
+  const label = b.querySelector('#btn-refresh-label');
+  if (label) label.textContent = refreshArmed ? '确认更新？' : '更新数据';
+  if (refreshArmed) {
+    refreshTimer = window.setTimeout(() => setRefreshArmed(false), REFRESH_CONFIRM_MS);
+  }
 }
 
 /**
@@ -1066,32 +1129,53 @@ function renderLineDetail(line) {
     );
   }
 
-  const stops = line.displayStopKeys.map((k) => state.stopByKey.get(k)).filter(Boolean);
-  if (stops.length) {
+  // 沿途站点：这条线路全程经过的站（按行驶顺序），含半径之外的
+  const dirGroups = line.dirs.filter((d) => d.allStops?.length);
+  if (dirGroups.length) {
     nodes.push(
       h(
         'div',
         {},
-        h('div', { class: 'detail-label' }, '半径内停靠站点 · 按行驶顺序'),
         h(
           'div',
-          { class: 'chips' },
-          stops.map((st, i) =>
+          { class: 'detail-label' },
+          `沿途站点 · 全程 ${dirGroups[0].allStops.length} 个（按行驶顺序）`,
+        ),
+        ...dirGroups.map((d, gi) =>
+          h(
+            'div',
+            { class: 'route-stops' },
+            dirGroups.length > 1 ? h('div', { class: 'route-stops-head' }, d.dir || `方向 ${gi + 1}`) : null,
             h(
-              'button',
-              {
-                type: 'button',
-                class: 'stop-chip',
-                title: `${st.name} · 距中心 ${st.dist} m`,
-                onClick: (e) => {
-                  e.stopPropagation();
-                  selectStop(st.key);
-                },
-              },
-              h('span', { class: 'idx' }, String(i + 1)),
-              st.name,
-              st.dist <= 35 ? h('span', { class: 'to-you' }, '· 就在中心') : null,
+              'div',
+              { class: 'chips' },
+              d.allStops.slice(0, ALONG_STOP_LIMIT).map((st, i) =>
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: `stop-chip${st.inRadius ? ' is-near' : ' is-out'}`,
+                    title: st.inRadius
+                      ? `${st.name || '未命名站点'} · 距中心 ${st.dist} m`
+                      : `${st.name || '未命名站点'} · 距中心 ${st.dist} m · 点一下跳过去按当前半径重搜`,
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      onAlongStopClick(st);
+                    },
+                  },
+                  h('span', { class: 'idx' }, String(i + 1)),
+                  st.name || '未命名站点',
+                  st.inRadius
+                    ? st.dist <= 35
+                      ? h('span', { class: 'to-you' }, '· 就在中心')
+                      : null
+                    : h('span', { class: 'away' }, `· ${(st.dist / 1000).toFixed(1)} km`),
+                ),
+              ),
             ),
+            d.allStops.length > ALONG_STOP_LIMIT
+              ? h('div', { class: 'detail-note' }, `… 还有 ${d.allStops.length - ALONG_STOP_LIMIT} 个站未显示`)
+              : null,
           ),
         ),
       ),
@@ -1102,9 +1186,21 @@ function renderLineDetail(line) {
     nodes.push(
       h('p', { class: 'detail-note' }, 'OSM 里这条线路关系没有路径几何，地图上画不出线，只能列出站点。'),
     );
-  } else if (!stops.length) {
+  } else if (!line.displayStopKeys.length) {
     nodes.push(
       h('p', { class: 'detail-note' }, '这条关系包含半径内的途经节点，但成员里没有可识别的站点信息。'),
+    );
+  }
+
+  // 数据是旧版抓的：沿途站有位置但没有名字（联网后「更新数据」可补全）
+  const unnamed = dirGroups.reduce((n, d) => n + d.allStops.filter((s) => !s.named).length, 0);
+  if (unnamed) {
+    nodes.push(
+      h(
+        'p',
+        { class: 'detail-note' },
+        `其中 ${unnamed} 个站没名字（这份数据是旧版抓的，联网后点页脚「更新数据」重新下载即可补全站名）。`,
+      ),
     );
   }
 
@@ -1321,10 +1417,14 @@ function syncControls() {
   const refreshLabel = city
     ? `更新 ${city.label} 全市公交数据（重新下载并覆盖本机缓存）`
     : '忽略缓存，重新实时查询当前位置';
-  els.btnRefresh.title = refreshLabel;
-  els.btnRefresh.setAttribute('aria-label', refreshLabel);
+  const refreshTitle = refreshArmed
+    ? `${refreshLabel} —— 再点一次「确认更新」才会执行`
+    : refreshLabel;
+  els.btnRefresh.title = refreshTitle;
+  els.btnRefresh.setAttribute('aria-label', refreshTitle);
   els.btnRefresh.classList.toggle('is-busy', !!state.loading);
   els.btnRefresh.disabled = !!state.loading;
+  if (state.loading && refreshArmed) setRefreshArmed(false);
   const src = sourceText();
   els.footSource.textContent = src;
   els.footSource.title = src;
@@ -1354,7 +1454,21 @@ function bindEvents() {
 
   els.btnRefresh.addEventListener('click', () => {
     if (state.loading) return;
+    // 二次确认：更新会重新下载全市数据（耗时较长），避免误触
+    if (!refreshArmed) {
+      setRefreshArmed(true);
+      toast('再点一次「确认更新」才会重新下载数据', 'info', 3200);
+      return;
+    }
+    setRefreshArmed(false);
     runQuery({ force: true });
+  });
+
+  // 点别处就取消待确认状态
+  document.addEventListener('pointerdown', (e) => {
+    if (!refreshArmed) return;
+    if (els.btnRefresh?.contains(e.target)) return;
+    setRefreshArmed(false);
   });
 
   els.btnBasemap.addEventListener('click', () => {

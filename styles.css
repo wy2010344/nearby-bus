@@ -979,6 +979,36 @@ a:focus-visible {
   color: var(--accent-text);
 }
 
+/* 沿途站点：半径内的用常规样式，半径外的压暗并标注距离 */
+.stop-chip.is-near {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.stop-chip.is-out {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.stop-chip .away {
+  font-size: 10px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.route-stops + .route-stops {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.route-stops-head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+
 /* 站点行 */
 .stop {
   flex: none;
@@ -1186,6 +1216,65 @@ a:focus-visible {
 
 .foot a:hover {
   text-decoration: underline;
+}
+
+/* 页脚行：数据来源说明 + 「更新数据」按钮（放这里避免误触） */
+.foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.foot-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foot-refresh {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.foot-refresh svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.foot-refresh:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: rgba(var(--tint), 0.05);
+}
+
+.foot-refresh.is-armed {
+  color: var(--accent-text);
+  border-color: var(--accent-line-strong);
+  background: var(--accent-soft);
+}
+
+.foot-refresh.is-busy svg {
+  animation: spin 0.9s linear infinite;
+}
+
+.foot-refresh[disabled] {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* ============ 地图悬浮提示 ============ */

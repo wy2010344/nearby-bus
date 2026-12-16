@@ -162,12 +162,79 @@ export function summarizeRaw(raw) {
 }
 
 /**
+ * 关系成员里的站点（沿途站）：
+ *   - 元素表里能查到的（半径内 / 新查询补回来的）→ 有名字和坐标
+ *   - 原始 Overpass 响应里，成员自带 role=stop/platform 且带坐标的 → 有坐标、名字可能没有
+ * @param {any[]} members
+ * @param {Map<string, any>} stopByKey
+ * @param {{lat: number, lon: number}} center
+ */
+function collectMemberStops(members, stopByKey, center) {
+  const out = [];
+  const seen = new Set();
+  for (const m of members || []) {
+    const tuple = Array.isArray(m);
+    const mtype = tuple ? m[0] : m.type; // 'w' / 'n' 或 'way' / 'node'
+    if (mtype !== 'way' && mtype !== 'w' && mtype !== 'node' && mtype !== 'n') continue;
+    const mref = tuple ? m[1] : m.ref;
+    const stopKey = (mtype === 'way' || mtype === 'w' ? 'w' : 'n') + mref;
+    if (seen.has(stopKey)) continue;
+    const st = stopByKey.get(stopKey);
+    if (st) {
+      seen.add(stopKey);
+      out.push({
+        key: stopKey,
+        name: st.name,
+        lat: st.lat,
+        lon: st.lon,
+        dist: st.dist,
+        inRadius: st.inRadius,
+        named: true,
+      });
+      continue;
+    }
+    // 紧凑格式里成员没有 role / 坐标，只有原始响应才认得出「这是站点」
+    if (tuple) continue;
+    const role = String(m.role || '');
+    if (!/^(stop|platform)/.test(role)) continue;
+    let lat = null;
+    let lon = null;
+    if (mtype === 'node' && typeof m.lat === 'number' && typeof m.lon === 'number') {
+      lat = m.lat;
+      lon = m.lon;
+    } else if (mtype === 'way' && Array.isArray(m.geometry) && m.geometry.length) {
+      let sx = 0;
+      let sy = 0;
+      for (const p of m.geometry) {
+        sx += p.lon;
+        sy += p.lat;
+      }
+      lat = sy / m.geometry.length;
+      lon = sx / m.geometry.length;
+    }
+    if (lat == null || lon == null) continue;
+    seen.add(stopKey);
+    out.push({
+      key: stopKey,
+      name: '',
+      lat,
+      lon,
+      dist: Math.round(haversine(center.lat, center.lon, lat, lon)),
+      inRadius: false,
+      named: false,
+    });
+  }
+  return out;
+}
+
+/**
  * @param {any} raw Overpass JSON（elements: 站点 + route relation；也支持 compactRaw 的紧凑格式）
  * @param {{lat: number, lon: number, radius: number}} center
  */
 export function buildModel(raw, { lat, lon, radius }) {
   const stops = [];
   const stopByKey = new Map();
+  let outsideStopCount = 0; // 半径之外的站点数量：新版查询会把线路全程的站点一起带回来
 
   for (const el of raw?.elements ?? []) {
     if (el.type !== 'node' && el.type !== 'way') continue;
@@ -188,6 +255,7 @@ export function buildModel(raw, { lat, lon, radius }) {
     };
     stops.push(stop);
     stopByKey.set(key, stop);
+    if (!stop.inRadius) outsideStopCount++;
   }
   stops.sort((a, b) => a.dist - b.dist || a.name.localeCompare(b.name, 'zh-Hans-CN'));
 
@@ -227,16 +295,9 @@ export function buildModel(raw, { lat, lon, radius }) {
     if (fullName && !line.names.includes(fullName)) line.names.push(fullName);
     line.relIds.push(el.id);
 
-    // 先找这个方向关系里、落在当前半径内的站点成员
-    const memberKeys = [];
-    for (const m of el.members || []) {
-      const tuple = Array.isArray(m);
-      const mtype = tuple ? m[0] : m.type; // 'w' / 'n' 或 'way' / 'node'
-      if (mtype !== 'way' && mtype !== 'w' && mtype !== 'node' && mtype !== 'n') continue;
-      const mref = tuple ? m[1] : m.ref;
-      const stopKey = (mtype === 'way' || mtype === 'w' ? 'w' : 'n') + mref;
-      if (stopByKey.get(stopKey)?.inRadius && !memberKeys.includes(stopKey)) memberKeys.push(stopKey);
-    }
+    // 这个方向关系里的所有站点成员（半径内外的都要，沿途站点要用）
+    const memberStops = collectMemberStops(el.members, stopByKey, { lat, lon });
+    const memberKeys = memberStops.filter((s) => s.inRadius).map((s) => s.key);
 
     const from = cleanText(t.from);
     const to = cleanText(t.to);
@@ -246,7 +307,7 @@ export function buildModel(raw, { lat, lon, radius }) {
 
     // 半径内没有这个方向的站点：不画该方向任何轨迹
     if (!memberKeys.length) {
-      line.dirs.push({ relId: el.id, dir, from, to, segCount: 0, stopKeys: [], segRange: null });
+      line.dirs.push({ relId: el.id, dir, from, to, segCount: 0, stopKeys: [], segRange: null, allStops: [] });
       continue;
     }
 
@@ -268,20 +329,34 @@ export function buildModel(raw, { lat, lon, radius }) {
       if (dEnd < dStart) pts.reverse();
     }
 
-    // 半径内站点投影到路径上，按行驶方向排序
+    // 站点成员投影到路径上，按行驶方向排序（沿途站点的先后就是它在路上的位置）
     const positioned = [];
-    for (const sk of memberKeys) {
-      const st = stopByKey.get(sk);
-      const hit = projectOnRoute(st, routeWays);
-      if (hit) positioned.push({ sk, hit });
+    for (const ms of memberStops) {
+      const hit = projectOnRoute(ms, routeWays);
+      if (hit) positioned.push({ ms, hit });
     }
     positioned.sort((a, b) => a.hit.wi - b.hit.wi || a.hit.si - b.hit.si || a.hit.t - b.hit.t);
 
-    const orderedStopKeys = positioned.length ? positioned.map((p) => p.sk) : [...memberKeys];
+    const orderedStopKeys = positioned.length
+      ? positioned.filter((p) => p.ms.inRadius).map((p) => p.ms.key)
+      : [...memberKeys];
+    // 半径内的站点（按行驶顺序）：决定画哪一段轨迹
+    const inRadiusPositioned = positioned.filter((p) => p.ms.inRadius);
+    // 全程站点（含半径外的），带名字与坐标，供线路详情里列出沿途站
+    const allStops = positioned.map((p) => ({
+      key: p.ms.key,
+      name: p.ms.name,
+      lat: p.ms.lat,
+      lon: p.ms.lon,
+      dist: p.ms.dist,
+      inRadius: p.ms.inRadius,
+      named: p.ms.named,
+      pathDist: Math.round(p.hit.dist),
+    }));
     // 几何缺失（例如只标了站点成员没有 way）时没法截断，但仍保留站点引用
     if (!routeWays.length) {
       const segCount = 0;
-      line.dirs.push({ relId: el.id, dir, from, to, segCount, stopKeys: orderedStopKeys, segRange: null });
+      line.dirs.push({ relId: el.id, dir, from, to, segCount, stopKeys: orderedStopKeys, segRange: null, allStops });
       for (const sk of orderedStopKeys) {
         if (!line.stopKeySet.has(sk)) {
           line.stopKeySet.add(sk);
@@ -296,8 +371,8 @@ export function buildModel(raw, { lat, lon, radius }) {
     const relSegs = [];
     const keptWayIds = new Set();
     const segStart = line.segments.length;
-    if (positioned.length) {
-      const first = positioned[0].hit;
+    if (inRadiusPositioned.length) {
+      const first = inRadiusPositioned[0].hit;
       for (let wi = first.wi; wi < routeWays.length; wi++) {
         const w = routeWays[wi];
         keptWayIds.add(w.ref);
@@ -330,6 +405,8 @@ export function buildModel(raw, { lat, lon, radius }) {
       to,
       segCount: relSegs.length,
       stopKeys: orderedStopKeys,
+      // 全程站点（含半径外），按行驶顺序
+      allStops,
       // 该方向在 line.segments 里的段范围 [start, end)；null 表示没有可画的几何
       segRange: relSegs.length ? [segStart, line.segments.length] : null,
     });
@@ -375,6 +452,8 @@ export function buildModel(raw, { lat, lon, radius }) {
     radius,
     stops,
     lines,
+    // 数据里是否带了半径外的站点（= 新版查询的完整沿途站点）
+    hasFullStopData: outsideStopCount > 0,
     stats: {
       stopCount: stops.length,
       lineCount: lines.length,

@@ -7,6 +7,10 @@
  *   3. 这些线路关系成员的完整几何（out body geom），用于画线
  *
  * 公共 Overpass 实例经常 502 / 超时，所以按镜像顺序尝试、整体再重试一轮。
+ *
+ * 另外还把这些线路关系「全程经过的站点」一并输出（relation 成员里的 stop/platform），
+ * 这样选中线路后能列出沿途所有站（哪怕站点在半径之外），点某个站还能跳过去按半径重搜。
+ * 这一段是可选的：扩展查询在所有镜像上都失败时，会自动退回基础查询（功能降级但仍可用）。
  */
 
 export const OVERPASS_MIRRORS = [
@@ -32,7 +36,19 @@ export class OverpassError extends Error {
   }
 }
 
-export function buildQuery({ lat, lon, radius }) {
+/**
+ * 线路关系「全程经过的站点」补充查询片段。
+ * 关系成员里的 stop / platform 节点与站台本身也是元素，用递归 + 标签过滤取出来，
+ * 这样它们的名字和坐标就跟着响应一起回来（否则只有半径内的站点有名字）。
+ */
+const MEMBER_STOPS_Q = `
+node(r.routes)["public_transport"~"^(platform|stop_position)$"]->.ms1;
+node(r.routes)["highway"="bus_stop"]->.ms2;
+way(r.routes)["public_transport"~"^platform(_entry_only|_exit_only)?$"]->.ms3;
+(.ms1; .ms2; .ms3;)->.memberStops;
+.memberStops out body center;`;
+
+export function buildQuery({ lat, lon, radius, withMemberStops = true }) {
   const around = `around:${Math.round(radius)},${lat.toFixed(6)},${lon.toFixed(6)}`;
   return `[out:json][timeout:90];
 (
@@ -46,6 +62,7 @@ export function buildQuery({ lat, lon, radius }) {
 )->.routes;
 .stops out center;
 .routes out body geom;
+${withMemberStops ? MEMBER_STOPS_Q : ''}
 `;
 }
 
@@ -142,13 +159,34 @@ async function requestWithMirrors(query, mirrors, { signal, onProgress, retryDel
   );
 }
 
+/**
+ * 先试扩展查询（带全程站点），所有镜像都失败就退回基础查询。
+ * 这样即使扩展语法在某个镜像上不被接受，应用依然能正常出图（只是没有全程站点）。
+ */
+async function queryWithFallback(buildFull, buildBasic, mirrors, opts) {
+  try {
+    return await requestWithMirrors(buildFull(), mirrors, opts);
+  } catch (err) {
+    if (opts?.signal?.aborted || err?.name === 'AbortError') throw err;
+    console.warn('[overpass] 扩展查询失败，退回基础查询：', err?.message || err);
+    const res = await requestWithMirrors(buildBasic(), mirrors, opts);
+    res.partialStops = true; // 标记：这份数据没有全程站点
+    return res;
+  }
+}
+
 export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
-  const query = buildQuery({ lat, lon, radius });
-  return requestWithMirrors(query, OVERPASS_MIRRORS, { signal, onProgress });
+  const opts = { signal, onProgress };
+  return queryWithFallback(
+    () => buildQuery({ lat, lon, radius }),
+    () => buildQuery({ lat, lon, radius, withMemberStops: false }),
+    OVERPASS_MIRRORS,
+    opts,
+  );
 }
 
 /** 一次拉下整个城市城区的公交站 + 线路关系（几何完整），供本地长期复用 */
-export function buildCityQuery({ bbox }) {
+export function buildCityQuery({ bbox, withMemberStops = true }) {
   const [s, w, n, e] = bbox;
   const area = `${s},${w},${n},${e}`;
   return `[out:json][timeout:240];
@@ -163,10 +201,16 @@ export function buildCityQuery({ bbox }) {
 )->.routes;
 .stops out center;
 .routes out body geom;
+${withMemberStops ? MEMBER_STOPS_Q : ''}
 `;
 }
 
 export async function queryCityOverpass({ city, signal, onProgress }) {
-  const query = buildCityQuery({ bbox: city.bbox });
-  return requestWithMirrors(query, CITY_MIRRORS, { signal, onProgress, retryDelayMs: 5000 });
+  const opts = { signal, onProgress, retryDelayMs: 5000 };
+  return queryWithFallback(
+    () => buildCityQuery({ bbox: city.bbox }),
+    () => buildCityQuery({ bbox: city.bbox, withMemberStops: false }),
+    CITY_MIRRORS,
+    opts,
+  );
 }

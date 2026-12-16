@@ -504,6 +504,32 @@ const toDay = msUntilNextSwitch(at(23)) / 3600000;
 check(Math.abs(toNight - (DAY_END_HOUR - 12)) < 0.05, '白天时段算到入夜还有 6.5 小时');
 check(Math.abs(toDay - (24 - 23 + DAY_START_HOUR)) < 0.05, '夜间算到天亮还有 7.5 小时');
 
+// 沿途站点：按行驶顺序列出，含半径之外的
+const line1 = model.lines.find((l) => l.key === '1') || model.lines[0];
+const dir1 = line1.dirs.find((d) => d.allStops?.length);
+check(!!dir1, '线路的方向带沿途站点列表');
+check(dir1.allStops.length >= dir1.stopKeys.length, '沿途站点不少于半径内站点');
+check(
+  dir1.allStops.filter((s) => s.inRadius).length === dir1.stopKeys.length,
+  '半径内的站点都出现在沿途列表里',
+);
+check(
+  dir1.allStops
+    .filter((s) => s.inRadius)
+    .map((s) => s.key)
+    .join('|') === dir1.stopKeys.join('|'),
+  '沿途列表里半径内站点的顺序与行驶顺序一致',
+);
+check(
+  dir1.allStops.every((s) => Number.isFinite(s.lat) && Number.isFinite(s.lon) && Number.isFinite(s.dist)),
+  '每个沿途站点都有坐标与距离',
+);
+check(
+  dir1.allStops.some((s) => !s.inRadius),
+  '沿途列表包含半径之外的站点（点它可跳过去重搜）',
+);
+check(model.hasFullStopData === false, '示例数据是旧版抓的：没有半径外站点的元素');
+
 // 主题化线路配色
 const relLum = (hex) => {
   const n = parseInt(hex.slice(1), 16);
