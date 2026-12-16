@@ -191,7 +191,8 @@ export function createMapView(container, handlers = {}) {
   const initialTheme = document.documentElement?.dataset?.theme === 'day' ? 'day' : 'night';
   const state = {
     scene: null,
-    model: null,
+    model: null, // 最近一次查询的模型（面板列表用）
+    models: [], // 累积的所有区域模型：地图上同时画着，切换范围不会把之前的线路抹掉
     byKey: new Map(),
     selection: { lineKeys: new Set(), stopKeys: new Set() }, // 多级选择栈里的线路 / 站点
     candidates: new Set(), // 下一层可选项（比如选中站点后服务该站的线路）
@@ -382,12 +383,11 @@ export function createMapView(container, handlers = {}) {
   // 集束几何里的并排间距 / 集束区 / 绕行半径都按“屏幕像素 → 米”换算；视角停稳后缩放偏差超过 0.2 级就重烘焙
   //（zoomend 与 moveend 都监听：缩放的停在一般由 zoomend 通知，惯性/动画被打断时 moveend 兜底）
   function maybeRebake() {
-    const model = state.model;
-    if (!model) return;
+    if (!state.models.length) return;
     const z = map.getZoom();
     if (Number.isFinite(state.bakedZoom) && Math.abs(z - state.bakedZoom) < 0.2) return;
     state.bakedZoom = z;
-    bundleModel(model, z);
+    for (const model of state.models) bundleModel(model, z);
     if (styleReady) refreshBundleData();
   }
   map.on('zoomend', maybeRebake);
@@ -419,7 +419,6 @@ export function createMapView(container, handlers = {}) {
     };
     addSource('area', { type: 'geojson', data: emptyFC() });
     addSource('route-sel', { type: 'geojson', data: emptyFC() });
-    addSource('ghost', { type: 'geojson', data: emptyFC() });
     addSource('stops', { type: 'geojson', data: emptyFC() });
     addSource('line-stops', { type: 'geojson', data: emptyFC() });
     addSource('stop-ring', { type: 'geojson', data: emptyFC() });
@@ -444,19 +443,6 @@ export function createMapView(container, handlers = {}) {
         'line-opacity': 0.55,
         'line-width': 1.3,
         'line-dasharray': [2.5, 2.5],
-      },
-    });
-    // 「旧区域」底图：中心移动后，之前选中的线路留在图上（虚线淡色），不至于凭空消失
-    addLayer({
-      id: 'ghost-line',
-      type: 'line',
-      source: 'ghost',
-      layout: LINE_LAYOUT,
-      paint: {
-        'line-color': ['get', 'color'],
-        'line-opacity': 0.58,
-        'line-width': 2.2,
-        'line-dasharray': [3, 2],
       },
     });
     // 并排线路（按需增删）插在 sel-casing 之前
@@ -568,9 +554,9 @@ export function createMapView(container, handlers = {}) {
 
   function syncBundleLayers() {
     removeBundleLayers();
-    const model = state.model;
-    if (!model || !map.getLayer?.('sel-casing')) return;
-    model.lines.forEach((line, i) => {
+    if (!state.models.length || !map.getLayer?.('sel-casing')) return;
+    const allLines = state.models.flatMap((m) => m.lines);
+    allLines.forEach((line, i) => {
       if (!lineRenderSegments(line).length) return;
       const srcId = `nb-ln-src-${i}`;
       const casId = `nb-ln-cas-${i}`;
@@ -670,10 +656,16 @@ export function createMapView(container, handlers = {}) {
   function pushStops() {
     const src = map.getSource?.('stops');
     if (!src) return;
-    src.setData({
-      type: 'FeatureCollection',
-      features: state.model ? state.model.stops.map(stopFeature) : [],
-    });
+    const feats = [];
+    const seen = new Set();
+    for (const m of state.models) {
+      for (const s of m.stops) {
+        if (seen.has(s.key)) continue;
+        seen.add(s.key);
+        feats.push(stopFeature(s));
+      }
+    }
+    src.setData({ type: 'FeatureCollection', features: feats });
   }
 
   function clearSelectionSources() {
@@ -708,16 +700,16 @@ export function createMapView(container, handlers = {}) {
 
   function applySelection() {
     if (!map.getSource?.('route-sel')) return;
-    const { model } = state;
     const lineKeys = [...state.selection.lineKeys];
     const stopKeys = [...state.selection.stopKeys];
-    if (!model) {
+    if (!state.models.length) {
       pushStops();
       clearSelectionSources();
       applyEmphasis();
       return;
     }
-    const selLines = lineKeys.map((k) => model.lines.find((l) => l.key === k)).filter(Boolean);
+    // 选中的线路可能来自不同区域（累积了好几片），统一从合并索引里取
+    const selLines = lineKeys.map((k) => state.byKey.get(k)).filter(Boolean);
 
     // 选中的线路叠加画在一起（各走各的颜色）
     map.getSource('route-sel').setData({
@@ -739,14 +731,22 @@ export function createMapView(container, handlers = {}) {
         }
       }
     }
-    const inRadiusStops = model.stops.filter((s) => stopKeySet.has(s.key));
+    const inRadiusStops = [];
+    const seenStops = new Set();
+    for (const m of state.models) {
+      for (const st of m.stops) {
+        if (!stopKeySet.has(st.key) || seenStops.has(st.key)) continue;
+        seenStops.add(st.key);
+        inRadiusStops.push(st);
+      }
+    }
     map.getSource('line-stops').setData({
       type: 'FeatureCollection',
       features: [...inRadiusStops.map(stopFeature), ...alongStops.map(alongStopFeature)],
     });
 
     // 选中的站点画高亮圈（可能有多级）
-    const ringStops = stopKeys.map((k) => findStop(model, k)).filter(Boolean);
+    const ringStops = stopKeys.map((k) => findStop(k)).filter(Boolean);
     map.getSource('stop-ring').setData({
       type: 'FeatureCollection',
       features: ringStops.map((st) => stopFeature(st)),
@@ -754,14 +754,18 @@ export function createMapView(container, handlers = {}) {
     applyEmphasis();
   }
 
-  /** 在模型里找站点：先查半径内的，再查沿途站点（含半径外） */
-  function findStop(model, key) {
-    const inRadius = model.stops.find((s) => s.key === key);
-    if (inRadius) return inRadius;
-    for (const line of model.lines) {
-      for (const d of line.dirs) {
-        for (const st of d.allStops || []) {
-          if (st.key === key) return st;
+  /** 在所有区域里找站点：先查范围内���，再查沿途站点（含半径外） */
+  function findStop(key) {
+    for (const model of state.models) {
+      const inRadius = model.stops.find((s) => s.key === key);
+      if (inRadius) return inRadius;
+    }
+    for (const model of state.models) {
+      for (const line of model.lines) {
+        for (const d of line.dirs) {
+          for (const st of d.allStops || []) {
+            if (st.key === key) return st;
+          }
         }
       }
     }
@@ -1024,55 +1028,52 @@ export function createMapView(container, handlers = {}) {
     isBasemapVisible: () => state.basemapVisible,
     setTheme,
     getTheme: () => state.theme,
+    getModels: () => state.models,
+    getLine: (key) => state.byKey.get(key),
 
-    /** 切换查询中心/半径：更新圆与中心点，清掉旧线路并飞到新范围 */
+    /** 切换查询中心/半径：更新圆与中心点（线路图层不动，累积的都在）并飞到新范围 */
     setScene(scene, { animate = true, keepZoom = false } = {}) {
       state.scene = { ...scene };
+      if (styleReady) pushScene();
+      fit(scene, animate, { keepZoom });
+    },
+
+    /** 清掉所有区域的线路（换地方重新查时用） */
+    clearModels() {
+      state.models = [];
       state.model = null;
       state.byKey = new Map();
       state.selection = { lineKeys: new Set(), stopKeys: new Set() };
       state.bakedZoom = NaN;
       if (styleReady) {
-        pushScene();
         syncBundleLayers();
         pushStops();
         clearSelectionSources();
         applyEmphasis();
       }
-      fit(scene, animate, { keepZoom });
     },
 
-    /** 填充线路与站点（model 为 null 表示清空）；按当前缩放烘焙集束几何 */
-    setModel(model, { fit: shouldFit = false, animate = true } = {}) {
+    /**
+     * 追加一个区域的模型：地图上同时保留之前所有区域的线路。
+     * 跳到别的站点重新搜索时，旧区域的线路不会被抹掉。
+     */
+    addModel(model, { fit: shouldFit = false, animate = true } = {}) {
+      if (!model) return;
+      state.models.push(model);
       state.model = model;
-      state.byKey = new Map(model ? model.lines.map((l) => [l.key, l]) : []);
-      state.selection = { lineKeys: new Set(), stopKeys: new Set() };
-      state.bakedZoom = NaN;
-      if (model) {
-        state.bakedZoom = map.getZoom();
-        bundleModel(model, state.bakedZoom);
-      }
+      // 线路索引合并（同名线路以最新区域为准）
+      for (const l of model.lines) state.byKey.set(l.key, l);
+      state.bakedZoom = map.getZoom();
+      bundleModel(model, state.bakedZoom);
       if (styleReady) {
         syncBundleLayers();
         pushStops();
-        clearSelectionSources();
         applyEmphasis();
+        applySelection();
       }
-      if (model && shouldFit) {
+      if (shouldFit) {
         fit({ lat: model.center.lat, lon: model.center.lon, radius: model.radius }, animate);
       }
-    },
-
-    /** 设置「旧区域」底图：中心移动前把已选线路的轨迹留下来，不至于凭空消失 */
-    setGhosts(features) {
-      const src = map.getSource?.('ghost');
-      if (src) src.setData({ type: 'FeatureCollection', features: features || [] });
-    },
-
-    /** 清掉「旧区域」底图 */
-    clearGhosts() {
-      const src = map.getSource?.('ghost');
-      if (src) src.setData(emptyFC());
     },
 
     /** 设置候选线路（下一层可选项）：只是加粗一点，其它线路照常显示 */

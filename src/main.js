@@ -349,6 +349,7 @@ const state = {
   themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
   alongStopByKey: new Map(), // 沿途站点索引（含半径外的）：key → 站点信息
   ghostLineInfo: new Map(), // 离开当前范围的已选线路：key → {badge,title,color}（面板上还能看到/回选）
+  lineColors: new Map(), // 线路 key → 颜色（跨区域保持同色）
 };
 
 let querySeq = 0;
@@ -426,8 +427,6 @@ const mapView = createMapView(els.map, {
   onPick: ({ lat, lon }) => {
     setPickMode(false, { keepSheet: true });
     state.center = { lat, lon };
-    mapView.clearGhosts();
-    state.ghostLineInfo.clear();
     runQuery();
   },
 });
@@ -538,15 +537,23 @@ function abortLive() {
   l.controller.abort();
 }
 
-/** 把原始 Overpass JSON 变成模型 + 配色，并显示到地图与列表 */
-function applyRaw(raw, source) {
+/**
+ * 把原始 Overpass JSON 变成模型 + 配色，并显示到地图与列表。
+ * append=true（跳到别的站点重新搜索）：之前的区域线路保留在地图上；
+ * append=false（定位 / 选点 / 改半径 / 刷新）：换地方，图上只留这一片。
+ */
+function applyRaw(raw, source, { append = false } = {}) {
   const model = buildModel(raw, { lat: state.center.lat, lon: state.center.lon, radius: state.radius });
   const conflicts = buildConflictGraph(model.lines);
   const colors = assignColors(
     model.lines.map((l) => l.key),
     conflicts,
   );
-  for (const line of model.lines) line.color = colors.get(line.key) || '#64748b';
+  for (const line of model.lines) {
+    // 同一条线路在多个区域出现时保持同一个颜色
+    line.color = state.lineColors.get(line.key) || colors.get(line.key) || '#64748b';
+    state.lineColors.set(line.key, line.color);
+  }
 
   state.model = model;
   state.lineByKey = new Map(model.lines.map((l) => [l.key, l]));
@@ -580,18 +587,26 @@ function applyRaw(raw, source) {
   state.source = source;
   state.error = null;
   state.hint = '';
-  // 模型换了（中心移动）：把旧模型里被选中的线路记下来（面板上还能看到/回选），
-  // 站点层级先清掉（老的站可能已经不在新范围里）
-  const keepLines = state.selStack.filter((x) => x.kind === 'line');
-  for (const item of keepLines) {
-    const l = state.lineByKey.get(item.key);
-    if (l) state.ghostLineInfo.set(item.key, { key: item.key, badge: l.badge, title: l.title, color: l.color });
+  if (append) {
+    // 累积：之前区域的线路留在图上，栈里的线路层级也留着
+    const keepLines = state.selStack.filter((x) => x.kind === 'line');
+    for (const item of keepLines) {
+      const l = mapView.getLine(item.key);
+      if (l) state.ghostLineInfo.set(item.key, { key: item.key, badge: l.badge, title: l.title, color: l.color });
+    }
+    state.selStack = keepLines;
+    state.selectedLine = keepLines.length ? keepLines[keepLines.length - 1].key : null;
+    state.selectedStop = null;
+    mapView.addModel(model, { fit: false });
+  } else {
+    // 换地方：清掉之前的区域，地图上只留这一片
+    state.selStack = [];
+    state.selectedLine = null;
+    state.selectedStop = null;
+    state.ghostLineInfo.clear();
+    mapView.clearModels();
+    mapView.addModel(model, { fit: false });
   }
-  state.selStack = keepLines;
-  state.selectedLine = keepLines.length ? keepLines[keepLines.length - 1].key : null;
-  state.selectedStop = null;
-
-  mapView.setModel(model, { fit: false });
   // 跳到半径外的站点后重搜：结果回来后自动选中那个站
   if (pendingStopKey) {
     const st = state.stopByKey.get(pendingStopKey);
@@ -661,18 +676,21 @@ function startLoading(kind, cityId = null) {
   return loading;
 }
 
-/** 统一查询入口：在城市范围内用城市数据（本地筛选），范围外回退到按点实时查询 */
-function runQuery({ force = false } = {}) {
+/**
+ * 统一查询入口：在城市范围内用城市数据（本地筛选），范围外回退到按点实时查询。
+ * append=true：跳到别的站点重新搜索时保留之前区域的线路（地图上累积显示）。
+ */
+function runQuery({ force = false, append = false } = {}) {
   abortLive();
   const seq = ++querySeq;
   state.error = null;
   state.hint = '';
   const city = findCity(state.center.lat, state.center.lon);
-  return city ? runCityScene(city, seq, force) : runPointScene(seq, force);
+  return city ? runCityScene(city, seq, force, append) : runPointScene(seq, force, append);
 }
 
 /** 用已缓存的城市数据，在当前中心点/半径上本地生成结果 */
-function applyCityRecord(city, record, { animate = true } = {}) {
+function applyCityRecord(city, record, { animate = true, append = false } = {}) {
   state.selectedLine = null;
   state.selectedStop = null;
   mapView.setScene(
@@ -680,24 +698,28 @@ function applyCityRecord(city, record, { animate = true } = {}) {
     { animate, keepZoom: state.keepZoomNextMove },
   );
   state.keepZoomNextMove = false;
-  applyRaw(record.res.data, {
-    kind: 'city',
-    label: city.label,
-    cityId: city.id,
-    summary: record.res.summary ?? null,
-    mirror: record.res.mirror,
-    elapsedMs: record.res.elapsedMs,
-    osmTimestamp: record.res.osmTimestamp,
-    capturedAt: record.t,
-  });
+  applyRaw(
+    record.res.data,
+    {
+      kind: 'city',
+      label: city.label,
+      cityId: city.id,
+      summary: record.res.summary ?? null,
+      mirror: record.res.mirror,
+      elapsedMs: record.res.elapsedMs,
+      osmTimestamp: record.res.osmTimestamp,
+      capturedAt: record.t,
+    },
+    { append },
+  );
 }
 
 /** 城市模式：本地有数据就直接用；没有（或用户点了更新）才下载整座城市 */
-async function runCityScene(city, seq, force) {
+async function runCityScene(city, seq, force, append = false) {
   const cached = await cityGet(city.id);
   if (seq !== querySeq) return;
   if (cached && !force) {
-    applyCityRecord(city, cached);
+    applyCityRecord(city, cached, { append });
     return;
   }
 
@@ -737,7 +759,7 @@ async function runCityScene(city, seq, force) {
     const stored = await citySet(city.id, value);
     if (seq !== querySeq) return;
     if (!stored) toast('浏览器存储写入失败：本次数据只在当前页面有效', 'error', 5200);
-    applyCityRecord(city, { ...value, t: Date.now() });
+    applyCityRecord(city, { ...value, t: Date.now() }, { append });
   } catch (err) {
     if (seq !== querySeq) return;
     endLoading(loading);
@@ -752,7 +774,7 @@ async function runCityScene(city, seq, force) {
 }
 
 /** 城市范围外：保留原来的按点查询 + 6 小时 IndexedDB 缓存 */
-async function runPointScene(seq, force) {
+async function runPointScene(seq, force, append = false) {
   const { lat, lon } = state.center;
   const radius = state.radius;
   const key = `q:${lat.toFixed(5)},${lon.toFixed(5)},${radius}`;
@@ -766,13 +788,17 @@ async function runPointScene(seq, force) {
       state.selectedStop = null;
       mapView.setScene({ lat, lon, radius }, { keepZoom: state.keepZoomNextMove });
       state.keepZoomNextMove = false;
-      applyRaw(hit.res.data, {
-        kind: 'cache',
-        mirror: hit.res.mirror,
-        elapsedMs: hit.res.elapsedMs,
-        osmTimestamp: hit.res.osmTimestamp,
-        capturedAt: hit.t,
-      });
+      applyRaw(
+        hit.res.data,
+        {
+          kind: 'cache',
+          mirror: hit.res.mirror,
+          elapsedMs: hit.res.elapsedMs,
+          osmTimestamp: hit.res.osmTimestamp,
+          capturedAt: hit.t,
+        },
+        { append },
+      );
       return;
     }
   }
@@ -804,7 +830,7 @@ async function runPointScene(seq, force) {
     cacheSet(key, {
       res: { data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
     });
-    applyRaw(data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp });
+    applyRaw(data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp }, { append });
   } catch (err) {
     if (seq !== querySeq) return;
     endLoading(loading);
@@ -950,7 +976,6 @@ function clearSelection() {
   state.ghostLineInfo.clear();
   syncSelFields();
   mapView.setSelection({ lineKeys: [], stopKeys: [] });
-  mapView.clearGhosts();
   renderAll();
 }
 
@@ -958,25 +983,6 @@ function clearSelection() {
 
 // 重新搜索完成后要选中的站点（沿路线的站，可能在原半径之外）
 let pendingStopKey = null;
-
-/** 中心要移动了：把当前选中的线路存成「旧区域」底图，免得它们凭空消失 */
-function captureGhosts() {
-  const model = state.model;
-  if (!model) return;
-  const feats = [];
-  for (const key of selLines()) {
-    const l = model.lines.find((x) => x.key === key);
-    if (!l) continue;
-    for (const seg of l.segments) {
-      feats.push({
-        type: 'Feature',
-        properties: { lineKey: l.key, color: l.color },
-        geometry: { type: 'LineString', coordinates: seg },
-      });
-    }
-  }
-  if (feats.length) mapView.setGhosts(feats);
-}
 
 /**
  * 点线路详情里的沿途站点：
@@ -989,7 +995,6 @@ function onAlongStopClick(st) {
     selectStop(st.key);
     return;
   }
-  captureGhosts(); // 旧区域的线路留在图上
   state.center = { lat: st.lat, lon: st.lon };
   pendingStopKey = st.key;
   // 连续选择时不要动缩放，只平移过去，避免画面抖动
@@ -997,7 +1002,8 @@ function onAlongStopClick(st) {
   toast(
     `正在按当前半径（${formatRadius(state.radius)}）搜索「${st.name || '该站'}」附近的线路…`,
   );
-  runQuery();
+  // append：之前区域的线路留在地图上（10 条 + 10 条一起显示）
+  runQuery({ append: true });
 }
 
 /** 把地图缩放到这条线路已绘出的站点（含半径外的），方便在图上点选 */
@@ -1096,8 +1102,6 @@ function locateMe({ silent = false } = {}) {
         els.btnLocate.classList.remove('is-busy');
         const { latitude, longitude, accuracy } = pos.coords;
         state.center = { lat: latitude, lon: longitude };
-        mapView.clearGhosts();
-        state.ghostLineInfo.clear();
         // 用上次选择的半径（启动时恢复的偏好）
         state.radius = state.radiusPref;
         updateRadiusUI();
@@ -1626,10 +1630,12 @@ function renderSelChain() {
   box.hidden = false;
   const chips = stack.map((item, i) => {
     const isLine = item.kind === 'line';
-    const line = isLine ? state.lineByKey.get(item.key) || state.ghostLineInfo.get(item.key) : null;
+    const line = isLine
+      ? mapView.getLine(item.key) || state.lineByKey.get(item.key) || state.ghostLineInfo.get(item.key)
+      : null;
     const stop = isLine ? null : state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
     const label = isLine ? line?.badge ?? '线路' : stop?.name || '未命名站点';
-    const isGhost = isLine && !state.lineByKey.has(item.key);
+    const isGhost = isLine && !mapView.getLine(item.key);
     const dot = isLine && line ? h('i', { class: 'chain-dot', style: { background: line.color || displayColor(line) } }) : null;
     return h(
       'span',
