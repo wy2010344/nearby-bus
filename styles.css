@@ -718,6 +718,16 @@ a:focus-visible {
   box-shadow: 0 0 0 2px rgba(var(--tint), 0.07);
 }
 
+/* 已经离开当前范围（旧区域）的线路 */
+.chain-chip.is-ghost {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.chain-chip.is-ghost .chain-main {
+  color: var(--muted);
+}
+
 .chain-main {
   display: inline-flex;
   align-items: center;

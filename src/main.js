@@ -348,6 +348,7 @@ const state = {
   theme: 'night', // 当前生效的主题：白天 / 夜间
   themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
   alongStopByKey: new Map(), // 沿途站点索引（含半径外的）：key → 站点信息
+  ghostLineInfo: new Map(), // 离开当前范围的已选线路：key → {badge,title,color}（面板上还能看到/回选）
 };
 
 let querySeq = 0;
@@ -425,6 +426,8 @@ const mapView = createMapView(els.map, {
   onPick: ({ lat, lon }) => {
     setPickMode(false, { keepSheet: true });
     state.center = { lat, lon };
+    mapView.clearGhosts();
+    state.ghostLineInfo.clear();
     runQuery();
   },
 });
@@ -577,8 +580,15 @@ function applyRaw(raw, source) {
   state.source = source;
   state.error = null;
   state.hint = '';
-  state.selStack = [];
-  state.selectedLine = null;
+  // 模型换了（中心移动）：把旧模型里被选中的线路记下来（面板上还能看到/回选），
+  // 站点层级先清掉（老的站可能已经不在新范围里）
+  const keepLines = state.selStack.filter((x) => x.kind === 'line');
+  for (const item of keepLines) {
+    const l = state.lineByKey.get(item.key);
+    if (l) state.ghostLineInfo.set(item.key, { key: item.key, badge: l.badge, title: l.title, color: l.color });
+  }
+  state.selStack = keepLines;
+  state.selectedLine = keepLines.length ? keepLines[keepLines.length - 1].key : null;
   state.selectedStop = null;
 
   mapView.setModel(model, { fit: false });
@@ -586,7 +596,8 @@ function applyRaw(raw, source) {
   if (pendingStopKey) {
     const st = state.stopByKey.get(pendingStopKey);
     if (st) {
-      state.selStack = [{ kind: 'stop', key: st.key }];
+      // 追加到已有层级后面（之前的线路保留，旧区域的还在图上）
+      state.selStack = [...state.selStack, { kind: 'stop', key: st.key }];
       state.selectedStop = st.key;
       state.tab = 'stops';
     }
@@ -622,7 +633,6 @@ function clearSceneState() {
   state.lineByKey = new Map();
   state.stopByKey = new Map();
   state.alongStopByKey = new Map();
-  state.selStack = [];
   state.selectedLine = null;
   state.selectedStop = null;
   state.tab = 'lines';
@@ -663,7 +673,6 @@ function runQuery({ force = false } = {}) {
 
 /** 用已缓存的城市数据，在当前中心点/半径上本地生成结果 */
 function applyCityRecord(city, record, { animate = true } = {}) {
-  state.selStack = [];
   state.selectedLine = null;
   state.selectedStop = null;
   mapView.setScene(
@@ -752,7 +761,6 @@ async function runPointScene(seq, force) {
     const hit = await cacheGet(key, CACHE_TTL_MS);
     if (seq !== querySeq) return;
     if (hit?.res?.data) {
-      state.selStack = [];
       state.selStack = [];
       state.selectedLine = null;
       state.selectedStop = null;
@@ -939,8 +947,10 @@ function clearSelection() {
   pendingStopKey = null;
   if (!state.selStack.length) return;
   state.selStack = [];
+  state.ghostLineInfo.clear();
   syncSelFields();
   mapView.setSelection({ lineKeys: [], stopKeys: [] });
+  mapView.clearGhosts();
   renderAll();
 }
 
@@ -948,6 +958,25 @@ function clearSelection() {
 
 // 重新搜索完成后要选中的站点（沿路线的站，可能在原半径之外）
 let pendingStopKey = null;
+
+/** 中心要移动了：把当前选中的线路存成「旧区域」底图，免得它们凭空消失 */
+function captureGhosts() {
+  const model = state.model;
+  if (!model) return;
+  const feats = [];
+  for (const key of selLines()) {
+    const l = model.lines.find((x) => x.key === key);
+    if (!l) continue;
+    for (const seg of l.segments) {
+      feats.push({
+        type: 'Feature',
+        properties: { lineKey: l.key, color: l.color },
+        geometry: { type: 'LineString', coordinates: seg },
+      });
+    }
+  }
+  if (feats.length) mapView.setGhosts(feats);
+}
 
 /**
  * 点线路详情里的沿途站点：
@@ -960,6 +989,7 @@ function onAlongStopClick(st) {
     selectStop(st.key);
     return;
   }
+  captureGhosts(); // 旧区域的线路留在图上
   state.center = { lat: st.lat, lon: st.lon };
   pendingStopKey = st.key;
   // 连续选择时不要动缩放，只平移过去，避免画面抖动
@@ -1066,6 +1096,8 @@ function locateMe({ silent = false } = {}) {
         els.btnLocate.classList.remove('is-busy');
         const { latitude, longitude, accuracy } = pos.coords;
         state.center = { lat: latitude, lon: longitude };
+        mapView.clearGhosts();
+        state.ghostLineInfo.clear();
         // 用上次选择的半径（启动时恢复的偏好）
         state.radius = state.radiusPref;
         updateRadiusUI();
@@ -1594,13 +1626,18 @@ function renderSelChain() {
   box.hidden = false;
   const chips = stack.map((item, i) => {
     const isLine = item.kind === 'line';
-    const line = isLine ? state.lineByKey.get(item.key) : null;
+    const line = isLine ? state.lineByKey.get(item.key) || state.ghostLineInfo.get(item.key) : null;
     const stop = isLine ? null : state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
     const label = isLine ? line?.badge ?? '线路' : stop?.name || '未命名站点';
-    const dot = isLine && line ? h('i', { class: 'chain-dot', style: { background: displayColor(line) } }) : null;
+    const isGhost = isLine && !state.lineByKey.has(item.key);
+    const dot = isLine && line ? h('i', { class: 'chain-dot', style: { background: line.color || displayColor(line) } }) : null;
     return h(
       'span',
-      { class: `chain-chip${isLine ? ' is-line' : ' is-stop'}${i === stack.length - 1 ? ' is-last' : ''}` },
+      {
+        class: `chain-chip${isLine ? ' is-line' : ' is-stop'}${i === stack.length - 1 ? ' is-last' : ''}${
+          isGhost ? ' is-ghost' : ''
+        }`,
+      },
       h(
         'button',
         {

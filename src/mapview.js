@@ -419,6 +419,7 @@ export function createMapView(container, handlers = {}) {
     };
     addSource('area', { type: 'geojson', data: emptyFC() });
     addSource('route-sel', { type: 'geojson', data: emptyFC() });
+    addSource('ghost', { type: 'geojson', data: emptyFC() });
     addSource('stops', { type: 'geojson', data: emptyFC() });
     addSource('line-stops', { type: 'geojson', data: emptyFC() });
     addSource('stop-ring', { type: 'geojson', data: emptyFC() });
@@ -443,6 +444,19 @@ export function createMapView(container, handlers = {}) {
         'line-opacity': 0.55,
         'line-width': 1.3,
         'line-dasharray': [2.5, 2.5],
+      },
+    });
+    // 「旧区域」底图：中心移动后，之前选中的线路留在图上（虚线淡色），不至于凭空消失
+    addLayer({
+      id: 'ghost-line',
+      type: 'line',
+      source: 'ghost',
+      layout: LINE_LAYOUT,
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-opacity': 0.58,
+        'line-width': 2.2,
+        'line-dasharray': [3, 2],
       },
     });
     // 并排线路（按需增删）插在 sel-casing 之前
@@ -1047,6 +1061,18 @@ export function createMapView(container, handlers = {}) {
       if (model && shouldFit) {
         fit({ lat: model.center.lat, lon: model.center.lon, radius: model.radius }, animate);
       }
+    },
+
+    /** 设置「旧区域」底图：中心移动前把已选线路的轨迹留下来，不至于凭空消失 */
+    setGhosts(features) {
+      const src = map.getSource?.('ghost');
+      if (src) src.setData({ type: 'FeatureCollection', features: features || [] });
+    },
+
+    /** 清掉「旧区域」底图 */
+    clearGhosts() {
+      const src = map.getSource?.('ghost');
+      if (src) src.setData(emptyFC());
     },
 
     /** 设置候选线路（下一层可选项）：只是加粗一点，其它线路照常显示 */
