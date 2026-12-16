@@ -11,6 +11,7 @@ import { assignColors } from './colors.js';
 import { assignOffsets } from './offsets.js';
 import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
 import { createMapView } from './mapview.js';
+import { initPWA } from './pwa.js';
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_RADIUS = 500;
@@ -1120,6 +1121,7 @@ function bindEvents() {
 async function boot() {
   fillPresets();
   bindEvents();
+  initPWA({ installTip: (msg) => toast(msg, 'info', 6200) });
   if (!loadDemo({ initial: true })) {
     renderAll();
     runQuery();

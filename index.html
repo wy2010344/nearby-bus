@@ -4,9 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>附近公交线网 · 半径内的站点与经过线路</title>
-  <meta name="description" content="定位或在地图上选点，一次看清 500 米内所有公交站、经过的线路与走向，每条线路用不重复的颜色叠在真实地图上。" />
+  <meta name="description" content="定位或在地图上选点，一次看清 500 米内所有公交站、经过的线路与走向，每条线路用不重复的颜色叠在真实地图上。可安装到手机桌面，离线也能看已下载的城市。" />
   <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0c0f14" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="附近公交" />
+  <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1115'/%3E%3Cpath d='M6 22 L13 10 L19 18 L26 8' stroke='%23ff6a2b' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <link rel="stylesheet" href="vendor/maplibre-gl.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -29,6 +37,9 @@
           <p>半径内的站点 · 经过的线路 · 一张图看清</p>
         </div>
       </div>
+      <button id="btn-install" class="btn btn-icon btn-install" type="button" title="安装到桌面" aria-label="安装到桌面" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+      </button>
     </header>
 
     <section class="controls" aria-label="查询条件">

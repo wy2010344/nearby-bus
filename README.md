@@ -16,6 +16,24 @@ npm start
 
 打开后先显示内置的昆明 · 南屏街 500 m 快照（`data/demo-data.js`），不联网也能看。
 
+## 移动端与 PWA
+
+已支持安装为 PWA（桌面 / 手机主屏幕），窄屏下界面自动变为「上方地图 + 底部抽屉」：
+
+- **Android Chrome / Edge**：点面板右上角的「安装」按钮，或浏览器菜单里的「安装应用 / 添加到主屏幕」。
+- **iOS Safari**：点面板右上角的「安装」按钮会提示「分享 → 添加到主屏幕」；iOS 没有 `beforeinstallprompt`，按提示手动添加即可。
+- **桌面 Chrome / Edge**：地址栏安装图标或面板里的「安装」按钮。
+- **安装条件**：需要 HTTPS 或 `localhost`（浏览器对 Service Worker、定位都要求安全上下文；手机通过局域网 `http://192.168.x.x` 访问时两者不可用，需部署到 HTTPS 或做端口转发/隧道）。
+- **移动端适配**：按钮 44px、选择框 42px（字号 16px 避免 iOS 聚焦放大）、列表行 ≥ 48px、地图控件 42px；适配刘海/底部安全区（`env(safe-area-inset-*)`）、`100dvh` 动态视口、禁用双击缩放延迟与下拉刷新；触屏隐藏跟随鼠标的悬停提示，点按直接选中。
+- **离线能力**（`sw.js`）：
+  - 安装时预缓存应用外壳（HTML/CSS/JS/MapLibre/示例数据/图标，约 2.4 MB），断网也能打开并查看内置示例。
+  - 页面导航「联网优先、离线回退缓存」，同源静态资源「缓存优先 + 后台静默更新」，联网时总能拿到新版本。
+  - 底图样式、瓦片、字体等跨域 GET 进入运行时缓存（上限 260 条，约 15–30 MB），去过的地方断网也能显示底图。
+  - 已下载的城市数据本来就在 IndexedDB 里，离线时切换半径 / 选点仍可本地筛选；只有首次下载或手动「更新数据」需要联网。Overpass 是 POST 请求，不经过 Service Worker 缓存。
+  - 发版更新：改动较大时把 `sw.js` 里的 `VERSION` 加一，旧缓存会在激活时自动清理。
+
+> 注意：首次访问时 Service Worker 在页面加载后才接管，所以「第一次打开就立刻断网刷新」尚无缓存；再联网刷新一次即可完全离线。手机真机定位需要 HTTPS，桌面 `localhost` 可直接用。
+
 ## 功能
 
 - **三种定位方式**：浏览器定位、地图选点、6 个快捷地点（昆明 / 北京 / 上海 / 广州 / 成都 / 重庆）。
@@ -49,14 +67,18 @@ npm start
 ## 目录结构
 
 ```
-index.html              页面骨架
-styles.css              样式（深色玻璃面板 + 移动端底部抽屉）
+index.html              页面骨架（含 manifest / iOS 元信息 / 安装按钮）
+styles.css              样式（深色玻璃面板 + 移动端底部抽屉 + 安全区适配）
+manifest.webmanifest    PWA 清单（名称、独立窗口、图标、主题色）
+sw.js                   Service Worker：应用外壳预缓存 + 底图瓦片运行时缓存
+icons/                  192 / 512 / maskable 512 / apple-touch-icon 图标
 vendor/                 本地打包的 MapLibre GL JS v6（mjs + worker + css）
 data/
   demo-raw.json         内置示例原始 Overpass 响应（昆明 · 南屏街 500 m）
   demo-data.js          同上的 JS 包装，供 <script> 直接加载
 src/
   main.js               主流程：状态、查询调度、城市/按点分支、渲染、事件
+  pwa.js                Service Worker 注册与“安装到桌面”入口（含 iOS 指引）
   mapview.js            MapLibre 封装：每条线路独立源与图层（偏移）、手动像素级命中检测、提示回调
   transit.js            Overpass JSON → 模型（站点、合并线路、几何）；冲突图；紧凑存储与摘要
   colors.js             OKLCH 候选色 + 冲突图着色（确定、不重复、拉大相邻色差）
@@ -84,5 +106,6 @@ node scripts/fetch-snapshot.mjs 25.0365 102.713 500 "昆明 · 南屏街"   # �
 - 并排偏移是每条线路一个全局常量偏移，不是按路段分段偏移：线路在共线路段错开，在它独行的路段也会带着同样偏移；极端密集走廊（超过约 5 条线完全共线）个别线路对仍可能贴得较近。
 - 公共 Overpass 节点时快时慢，偶尔需要重试；全市下载体积较大（昆明城区约 13 MB 原始 JSON，下载需几十秒），浏览器里首次下载较慢属于预期。
 - 浏览器 IndexedDB 配额因环境而异；存储失败会提示但不影响本次使用。
+- PWA 的安装、Service Worker 与定位都要求 HTTPS（`localhost` 例外）。离线能力依赖至少一次联网访问完成 Service Worker 接管；底图瓦片运行时缓存限量 260 条（约 15–30 MB），离线时未缓存区域底图会空白，但线路与站点（来自示例或已缓存的城市数据）仍可显示与交互。
 - OSM 数据的站点与线路完整度因城市而异；OSM 坐标为 WGS-84，与国内高德 / 腾讯地图（GCJ-02）底图直接叠加会有偏移，本项目的底图使用 OpenFreeMap / OSM，不受影响。
 - 数据 © OpenStreetMap contributors，遵循 ODbL 许可；页面底部已保留署名。
