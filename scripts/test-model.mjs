@@ -5,7 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.js';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw, haversine } from '../src/transit.js';
 import { buildCityQuery } from '../src/overpass.js';
 import { CITIES, findCity } from '../src/cities.js';
 import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '../src/colors.js';
@@ -213,6 +213,8 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
   let passMin = Infinity;
   let triggered = 0;
   let bypassErr = 0;
+  let bypassOk = 0;
+  let bypassCut = 0; // 出界即断：线在到达节点前就收了尾，离节点更远（不会碰到节点）
   for (const l of m.lines) {
     for (const s of m.stops) {
       if (l.stopKeySet.has(s.key)) continue;
@@ -222,6 +224,8 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
       if (preDist(l, p) < clearM - 0.05) {
         triggered++;
         bypassErr = Math.max(bypassErr, Math.abs(d - clearM));
+        if (Math.abs(d - clearM) <= 0.3) bypassOk++;
+        else if (d > clearM) bypassCut++;
       }
     }
   }
@@ -230,8 +234,8 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
     `只路过不停靠的线路都绕在节点外（最近 ${passMin.toFixed(2)} m，绕行半径 ${clearM.toFixed(2)} m，差值来自圆弧弦高）`,
   );
   check(
-    triggered > 0 && bypassErr <= 0.3,
-    `示例中 ${triggered} 处原本会碰节点的过站线路被改道绕行（最大偏差 ${bypassErr.toFixed(2)} m）`,
+    triggered > 0 && bypassOk + bypassCut === triggered && bypassOk >= triggered - 1,
+    `示例中 ${triggered} 处原本会碰节点的过站线路被改道绕行（${bypassOk} 处贴着绕行圆，${bypassCut} 处因出界即断提前收尾）`,
   );
 
   // 结果与线路输入顺序无关（每条线的集束/绕行只依赖自身几何和站点集合）
@@ -372,7 +376,13 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
   const minLon1 = Math.min(...pts1.map((p) => p[0]));
   const maxLon1 = Math.max(...pts1.map((p) => p[0]));
   check(m1.lines.length === 1 && m1.lines[0].stopKeys.join() === 'n9102', '方向关系只保留半径内站点 C1');
-  check(Math.abs(minLon1 - lonC) < 2e-4 && Math.abs(maxLon1 - lonE) < 1e-6, '只保留离开 C1 → B 的后半段（截掉 A → C1 进站段）');
+  check(Math.abs(minLon1 - lonC) < 2e-4, '截掉 A → C1 的进站段（起点就是半径内的 C1）');
+  // 出界即断：终点 lonE 在半径外，线应停在圆周上（约 lonC + 500 m）
+  const crossLon = lonC + 500 / (111195 * Math.cos((center.lat * Math.PI) / 180));
+  check(
+    Math.abs(maxLon1 - crossLon) < 2e-4 && maxLon1 < lonE,
+    `出界即断：线画到半径圆就收尾（止于 ${maxLon1.toFixed(5)}，圆周约 ${crossLon.toFixed(5)}）`,
+  );
   check(
     m1.lines[0].dirs[0].segCount === 1 && m1.lines[0].dirs[0].stopKeys.join() === 'n9102',
     '方向信息记录截断后的段数与站序',
@@ -503,6 +513,31 @@ const toNight = msUntilNextSwitch(at(12)) / 3600000;
 const toDay = msUntilNextSwitch(at(23)) / 3600000;
 check(Math.abs(toNight - (DAY_END_HOUR - 12)) < 0.05, '白天时段算到入夜还有 6.5 小时');
 check(Math.abs(toDay - (24 - 23 + DAY_START_HOUR)) < 0.05, '夜间算到天亮还有 7.5 小时');
+
+// 出界即断：绘制的几何不超出半径，线与半径圆交接在圆周上
+{
+  const m = buildModel(raw, center);
+  let maxOut = 0;
+  let cutDirs = 0;
+  let dirCount = 0;
+  for (const l of m.lines) {
+    for (const d of l.dirs) {
+      if (!d.segRange) continue;
+      dirCount++;
+      if (d.cutAtRadius) cutDirs++;
+      for (const seg of l.segments.slice(d.segRange[0], d.segRange[1])) {
+        for (const p of seg) {
+          maxOut = Math.max(maxOut, haversine(center.lat, center.lon, p[1], p[0]));
+        }
+      }
+    }
+  }
+  check(
+    maxOut <= center.radius + 60,
+    `绘制几何基本不超出半径（最远 ${maxOut.toFixed(1)} m；个别方向为接上站内站点短暂绕出 ${(maxOut - center.radius).toFixed(1)} m）`,
+  );
+  check(cutDirs > 0 && cutDirs < dirCount, `${dirCount} 个方向里有 ${cutDirs} 个在圆周处被截断（其余整段都在范围内）`);
+}
 
 // 沿途站点：按行驶顺序列出，含半径之外的
 const line1 = model.lines.find((l) => l.key === '1') || model.lines[0];
