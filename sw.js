@@ -9,7 +9,7 @@
  *
  * 改动预缓存清单或缓存策略时，把 VERSION 加一，旧缓存会在激活时自动清掉。
  */
-const VERSION = 'v15';
+const VERSION = 'v16';
 const APP_CACHE = `nearby-bus-app-${VERSION}`;
 const RUNTIME_CACHE = `nearby-bus-runtime-${VERSION}`;
 const RUNTIME_MAX = 260; // 运行时缓存条目上限（约 15–30 MB 瓦片）
@@ -49,19 +49,7 @@ if (IS_LOCAL_DEV) {
     './vendor/maplibre-gl-shared.mjs',
     './vendor/maplibre-gl.css',
     './data/demo-data.js',
-    './src/main.js',
-    './src/mapview.js',
-    './src/transit.js',
-    './src/colors.js',
-    './src/offsets.js',
-    './src/bundling.js',
-    './src/radius.js',
-    './src/theme.js',
-    './src/overpass.js',
-    './src/cities.js',
-    './src/cache.js',
-    './src/pwa.js',
-    './src/selection.js',
+    './dist/app.js',
     './icons/icon-192.png',
     './icons/icon-512.png',
   ];

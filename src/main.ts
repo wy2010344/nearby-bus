@@ -4,32 +4,67 @@
  * 流程：定位 / 选点 / 快捷地点 → 半径内公交站 → 经过的线路 → 不重复配色 → 叠在真实底图上
  * 数据：Overpass API（公共镜像，带本地 IndexedDB 缓存）+ 内置示例快照（data/demo-data.js，离线可用）
  */
-import { queryOverpass, queryCityOverpass } from './overpass.js';
-import { findCity } from './cities.js';
-import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.js';
-import { placeSelection, deriveAnchors, areaKey } from './selection.js';
-import { assignColors, adaptColorForTheme } from './colors.js';
-import { assignOffsets } from './offsets.js';
+import { queryOverpass, queryCityOverpass } from './overpass.ts';
+import { findCity } from './cities.ts';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.ts';
+import { placeSelection, deriveAnchors, areaKey } from './selection.ts';
+import type { SelectionLookup } from './selection.ts';
+import { assignColors, adaptColorForTheme } from './colors.ts';
+import { assignOffsets } from './offsets.ts';
 import {
   clampRadius,
   sliderToRadius,
   radiusToSlider,
   formatRadius,
-  R_MIN,
-  R_MAX,
   R_DEFAULT,
   SLIDER_STEPS,
-} from './radius.js';
-import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
-import { createMapView, BASEMAP_ICONS } from './mapview.js';
-import { createThemeController } from './theme.js';
-import { initPWA } from './pwa.js';
+} from './radius.ts';
+import { cacheGet, cacheSet, cityGet, citySet } from './cache.ts';
+import type { CityCacheEntry, CityCacheValue, PointCacheEntry } from './cache.ts';
+import { createMapView, BASEMAP_ICONS } from './mapview.ts';
+import type { HoverHit, MapViewAPI } from './mapview.ts';
+import { createThemeController } from './theme.ts';
+import type { ResolvedTheme, ThemeMode } from './theme.ts';
+import { initPWA } from './pwa.ts';
+import type {
+  LatLon,
+  Line,
+  Model,
+  RawData,
+  RawSummary,
+  Scene,
+  SelectionItem,
+  Stop,
+  StopInfo,
+} from './types.ts';
+
+interface DemoMeta {
+  lat: number;
+  lon: number;
+  radius: number;
+  label?: string;
+  mirror?: string;
+  osmTimestamp?: string;
+  capturedAt?: number;
+}
+
+interface DemoData {
+  meta: DemoMeta;
+  raw: RawData;
+}
+
+declare global {
+  interface Window {
+    __NEARBY_BUS_DEMO__?: DemoData;
+    __nearbyBus?: unknown;
+  }
+}
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_RADIUS = R_DEFAULT;
 const ALONG_STOP_LIMIT = 40; // 线路详情里最多列出多少个沿途站点
 
-const ICONS = {
+const ICONS: Record<string, string> = {
   route:
     '<circle cx="5.5" cy="18.5" r="2"/><circle cx="18.5" cy="5.5" r="2"/><path d="M7.4 17.3 11 11l4 3.4 2.7-6.9"/>',
   pin: '<path d="M12 21s-6.5-5.6-6.5-10.2a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.6" r="2.2"/>',
@@ -43,8 +78,8 @@ const ICONS = {
 
 /* ---------------- 小工具 ---------------- */
 
-function h(tag, attrs = {}, ...children) {
-  const el = document.createElement(tag);
+function h(tag: string, attrs: Record<string, any> = {}, ...children: unknown[]): HTMLElement {
+  const el = document.createElement(tag) as HTMLElement & Record<string, any>;
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
@@ -60,26 +95,26 @@ function h(tag, attrs = {}, ...children) {
       }
     } else el.setAttribute(k, v);
   }
-  for (const c of children.flat(Infinity)) {
+  for (const c of (children as unknown[]).flat(Infinity)) {
     if (c == null || c === false || c === '') continue;
-    el.append(c.nodeType ? c : document.createTextNode(String(c)));
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   return el;
 }
 
-function icon(name, cls = '') {
+function icon(name: string, cls = ''): HTMLElement {
   const span = document.createElement('span');
   if (cls) span.className = cls;
   span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
   return span;
 }
 
-function tint(hex, alphaHex = '2e') {
+function tint(hex: string, alphaHex = '2e'): string {
   return /^#[0-9a-f]{6}$/i.test(hex || '') ? `${hex}${alphaHex}` : 'rgba(148,163,184,.15)';
 }
 
 /** 向白色混合，给深色面板上的彩色字提亮（地图上的线仍用原色） */
-function lighten(hex, k = 0.32) {
+function lighten(hex: string, k = 0.32): string {
   const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
   if (!m) return hex || '#cbd5e1';
   const n = parseInt(m[1], 16);
@@ -87,7 +122,7 @@ function lighten(hex, k = 0.32) {
   return `#${ch.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 }
 
-function fmtTime(iso) {
+function fmtTime(iso: string | number | null | undefined): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
@@ -104,30 +139,111 @@ function fmtTime(iso) {
   }
 }
 
-const $ = (id) => document.getElementById(id);
+function byId<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`页面缺少元素 #${id}`);
+  return el as T;
+}
+
 const els = {
-  panel: $('panel'),
-  map: $('map'),
-  notice: $('notice'),
-  stats: $('stats'),
-  tabs: $('tabs'),
-  list: $('list'),
-  inpRadius: $('inp-radius'),
-  rngRadius: $('rng-radius'),
-  coord: $('coord-line'),
-  footSource: $('foot-source'),
-  selChain: $('sel-chain'),
-  btnLocate: $('btn-locate'),
-  btnPick: $('btn-pick'),
-  btnRefresh: $('btn-refresh'),
-  btnBasemap: $('btn-basemap'),
-  btnTheme: $('btn-theme'),
-  btnSheet: $('btn-sheet'),
-  sheetSummary: $('sheet-summary'),
-  sheetAction: $('sheet-action'),
-  tip: $('tip'),
-  toast: $('toast'),
+  panel: byId<HTMLElement>('panel'),
+  map: byId<HTMLElement>('map'),
+  notice: byId<HTMLElement>('notice'),
+  stats: byId<HTMLElement>('stats'),
+  tabs: byId<HTMLElement>('tabs'),
+  list: byId<HTMLElement>('list'),
+  inpRadius: byId<HTMLInputElement>('inp-radius'),
+  rngRadius: byId<HTMLInputElement>('rng-radius'),
+  coord: byId<HTMLElement>('coord-line'),
+  footSource: byId<HTMLElement>('foot-source'),
+  selChain: byId<HTMLElement>('sel-chain'),
+  btnLocate: byId<HTMLButtonElement>('btn-locate'),
+  btnPick: byId<HTMLButtonElement>('btn-pick'),
+  btnRefresh: byId<HTMLButtonElement>('btn-refresh'),
+  btnBasemap: byId<HTMLButtonElement>('btn-basemap'),
+  btnTheme: byId<HTMLButtonElement>('btn-theme'),
+  btnSheet: byId<HTMLButtonElement>('btn-sheet'),
+  sheetSummary: byId<HTMLElement>('sheet-summary'),
+  sheetAction: byId<HTMLElement>('sheet-action'),
+  tip: byId<HTMLDivElement>('tip'),
+  toast: byId<HTMLDivElement>('toast'),
 };
+
+/* ---------------- 类型 ---------------- */
+
+type SourceKind = 'demo' | 'live' | 'cache' | 'city';
+
+interface SourceInfo {
+  kind: SourceKind;
+  label?: string;
+  cityId?: string;
+  summary?: RawSummary | null;
+  mirror?: string | null;
+  elapsedMs?: number;
+  osmTimestamp?: string | null;
+  capturedAt?: number;
+}
+
+interface AreaRecord {
+  key: string;
+  center: LatLon;
+  radius: number;
+  raw: RawData;
+  source: SourceInfo;
+  model: Model;
+}
+
+interface LoadingState {
+  kind: 'city' | 'point';
+  cityId: string | null;
+  areaKey: string | null;
+  controller: AbortController;
+  startedAt: number;
+  mirror: string | null;
+  attempt: number;
+  tickTimer: number;
+}
+
+interface AppState {
+  /** 唯一事实来源：初始查询点（含半径）+ 多级选择栈 */
+  origin: LatLon & { radius: number };
+  center: LatLon;
+  radius: number;
+  radiusPref: number;
+  /** 区域键 → { key, center, radius, raw, source, model }（查询结果缓存） */
+  areaStore: Map<string, AreaRecord>;
+  /** 当前地图上显示的区域模型（推导结果，不手工增删） */
+  models: Model[];
+  /** 上次推给 mapView 的模型列表，用于跳过重复重建 */
+  appliedModels: Model[] | null;
+  /** 上次应用到地图视角的 {lat, lon, radius} */
+  viewScene: Scene | null;
+  /** 最新一片区域的模型（面板列表用） */
+  model: Model | null;
+  lineByKey: Map<string, Line>;
+  /** 最新一片区域半径内的站点 */
+  stopByKey: Map<string, Stop>;
+  /** 所有当前显示区域的站点索引（含沿途站） */
+  stopInfoByKey: Map<string, StopInfo>;
+  source: SourceInfo | null;
+  loading: LoadingState | null;
+  error: { message: string; kind: 'city' | 'point' } | null;
+  hint: string;
+  selectedLine: string | null;
+  selectedStop: string | null;
+  /** 多级选择栈：[{kind:'line'|'stop', key, lat?, lon?}]，层级规则 线路 → 该线的站 → 该站的线 → … */
+  selStack: SelectionItem[];
+  tab: 'lines' | 'stops';
+  pickMode: boolean;
+  locating: boolean;
+  basemapVisible: boolean;
+  theme: ResolvedTheme;
+  themeMode: ThemeMode;
+  /** 沿途站点索引（含半径外的）：key → 站点信息 */
+  alongStopByKey: Map<string, StopInfo>;
+  /** 线路 key → 颜色（跨区域保持同色） */
+  lineColors: Map<string, string>;
+}
 
 /* ---------------- 移动端底部抽屉：收起 / 展开 ---------------- */
 
@@ -137,7 +253,7 @@ const isMobileSheet = () => mqMobile.matches;
 let sheetCollapsed = false;
 let pickCollapsedSheet = false; // 进入选点模式时是否由程序自动收起了面板
 
-function loadSheetPref() {
+function loadSheetPref(): boolean {
   try {
     return localStorage.getItem(SHEET_PREF_KEY) === '1';
   } catch {
@@ -145,7 +261,7 @@ function loadSheetPref() {
   }
 }
 
-function saveSheetPref(v) {
+function saveSheetPref(v: boolean): void {
   try {
     localStorage.setItem(SHEET_PREF_KEY, v ? '1' : '0');
   } catch {
@@ -153,7 +269,7 @@ function saveSheetPref(v) {
   }
 }
 
-function renderSheet() {
+function renderSheet(): void {
   if (!els.btnSheet) return;
   const radiusText = formatRadius(state.radius);
   let sum = '';
@@ -182,7 +298,7 @@ function renderSheet() {
   els.btnSheet.setAttribute('aria-label', sheetCollapsed ? '展开线路面板' : '收起面板，查看整张地图');
 }
 
-function setSheetCollapsed(collapsed, { persist = true } = {}) {
+function setSheetCollapsed(collapsed: boolean, { persist = true } = {}): void {
   sheetCollapsed = !!collapsed;
   els.panel.classList.toggle('is-collapsed', sheetCollapsed);
   document.body.classList.toggle('sheet-collapsed', sheetCollapsed);
@@ -192,7 +308,7 @@ function setSheetCollapsed(collapsed, { persist = true } = {}) {
 }
 
 /** 面板展开后会挡住屏幕下半部分，重新框选当前范围，让圆落在可见区域里 */
-function refitForSheet() {
+function refitForSheet(): void {
   if (!isMobileSheet() || !state.model || state.loading) return;
   mapView.fit({ lat: state.center.lat, lon: state.center.lon, radius: state.radius }, true);
 }
@@ -201,7 +317,7 @@ function refitForSheet() {
 
 const RADIUS_PREF_KEY = 'nearby-bus:radius';
 
-function loadRadiusPref() {
+function loadRadiusPref(): number {
   try {
     const v = Number(localStorage.getItem(RADIUS_PREF_KEY));
     return Number.isFinite(v) && v > 0 ? clampRadius(v) : DEFAULT_RADIUS;
@@ -210,7 +326,7 @@ function loadRadiusPref() {
   }
 }
 
-function saveRadiusPref(v) {
+function saveRadiusPref(v: number): void {
   try {
     localStorage.setItem(RADIUS_PREF_KEY, String(clampRadius(v)));
   } catch {
@@ -219,7 +335,7 @@ function saveRadiusPref(v) {
 }
 
 /** 滑块与数字框同步显示当前半径 */
-function updateRadiusUI() {
+function updateRadiusUI(): void {
   // 正在输入框里打字时不要回写，否则会打断输入（"15" 会被夹成 "100"）
   if (els.inpRadius && document.activeElement !== els.inpRadius) {
     els.inpRadius.value = String(state.radius);
@@ -233,7 +349,7 @@ function updateRadiusUI() {
 }
 
 /** 拖动滑块时的即时预览：只改半径圆与读数，数据刷新交给防抖后的 refreshRadius */
-function previewRadius(r) {
+function previewRadius(r: number): void {
   const next = clampRadius(r);
   state.radius = next;
   updateRadiusUI();
@@ -241,7 +357,7 @@ function previewRadius(r) {
 }
 
 let radiusTimer = 0;
-function scheduleRadiusRefresh() {
+function scheduleRadiusRefresh(): void {
   clearTimeout(radiusTimer);
   radiusTimer = window.setTimeout(() => {
     radiusTimer = 0;
@@ -250,7 +366,7 @@ function scheduleRadiusRefresh() {
 }
 
 /** 确定半径：更新状态与偏好，然后重新出结果 */
-function commitRadius(r) {
+function commitRadius(r: number): void {
   const next = clampRadius(r);
   previewRadius(next);
   state.radiusPref = next;
@@ -262,7 +378,7 @@ function commitRadius(r) {
 
 const BASEMAP_PREF_KEY = 'nearby-bus:basemap-visible';
 
-function loadBasemapPref() {
+function loadBasemapPref(): boolean {
   try {
     const v = localStorage.getItem(BASEMAP_PREF_KEY);
     return v === null ? true : v === '1';
@@ -271,7 +387,7 @@ function loadBasemapPref() {
   }
 }
 
-function saveBasemapPref(v) {
+function saveBasemapPref(v: boolean): void {
   try {
     localStorage.setItem(BASEMAP_PREF_KEY, v ? '1' : '0');
   } catch {
@@ -279,13 +395,13 @@ function saveBasemapPref(v) {
   }
 }
 
-function setBasemapVisible(v) {
+function setBasemapVisible(v: boolean): void {
   state.basemapVisible = !!v;
   mapView.setBasemapVisible(state.basemapVisible);
 }
 
 /** 面板按钮与地图右上角按钮保持同一状态 */
-function renderBasemapButton() {
+function renderBasemapButton(): void {
   const b = els.btnBasemap;
   if (!b) return;
   const on = state.basemapVisible;
@@ -298,14 +414,14 @@ function renderBasemapButton() {
 
 /* ---------------- 状态 ---------------- */
 
-const state = {
+const state: AppState = {
   // 唯一事实来源：初始查询点（含半径）+ 多级选择栈。
   // 地图上显示哪些区域/线路全部由这两者纯推导出来（见 reconcile / deriveAnchors）。
   origin: { lat: 25.0365, lon: 102.713, radius: DEFAULT_RADIUS },
   center: { lat: 25.0365, lon: 102.713 }, // 当前生效区域圆心（由 origin + 最深锚点派生）
   radius: DEFAULT_RADIUS,
   radiusPref: DEFAULT_RADIUS, // 记住的半径（下次进入沿用）
-  areaStore: new Map(), // 区域键 → { key, center, radius, raw, source, model }（查询结果缓存）
+  areaStore: new Map(), // 区域结果池
   models: [], // 当前地图上显示的区域模型（推导结果，不手工增删）
   appliedModels: null, // 上次推给 mapView 的模型列表，用于跳过重复重建
   viewScene: null, // 上次应用到地图视角的 {lat, lon, radius}
@@ -313,31 +429,31 @@ const state = {
   lineByKey: new Map(),
   stopByKey: new Map(), // 最新一片区域半径内的站点
   stopInfoByKey: new Map(), // 所有当前显示区域的站点索引（含沿途站）
-  source: null, // { kind: 'demo'|'live'|'cache'|'city', ... }
-  loading: null, // { kind: 'city'|'point', controller, startedAt, mirror, attempt, tickTimer, areaKey }
-  error: null, // { message, kind }
+  source: null,
+  loading: null,
+  error: null,
   hint: '',
   selectedLine: null, // 栈里最后一个「线路」层（兼容旧字段）
   selectedStop: null, // 栈里最后一个「站点」层
-  selStack: [], // 多级选择栈：[{kind:'line'|'stop', key, lat?, lon?}]，层级规则 线路 → 该线的站 → 该站的线 → …
+  selStack: [], // 多级选择栈
   tab: 'lines',
   pickMode: false,
   locating: false,
   basemapVisible: true, // 底图是否显示（只画线网时可关掉，避免底图干扰）
   theme: 'night', // 当前生效的主题：白天 / 夜间
   themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
-  alongStopByKey: new Map(), // 沿途站点索引（含半径外的）：key → 站点信息
+  alongStopByKey: new Map(), // 沿途站点索引（含半径外的）
   lineColors: new Map(), // 线路 key → 颜色（跨区域保持同色）
 };
 
 let loadSeq = 0; // 区域加载序号（取消 / 切换选择时递增，旧结果回来会被丢弃）
-let loadingKey = null; // 正在加载的区域键
+let loadingKey: string | null = null; // 正在加载的区域键
 
 /* ---------------- 昼夜主题 ---------------- */
 
 // 主题控制器：自动模式按本地时间切换昼夜，手动模式固定一种。
 // 必须在建地图之前创建——地图创建时会读 <html data-theme> 决定用哪套底图。
-const THEME_MODE_LABEL = {
+const THEME_MODE_LABEL: Record<ThemeMode, string> = {
   auto: '自动（按本地时间）',
   day: '白天',
   night: '夜间',
@@ -353,7 +469,7 @@ const themeController = createThemeController({
   },
 });
 
-function renderThemeButton() {
+function renderThemeButton(): void {
   const b = els.btnTheme;
   if (!b) return;
   const mode = state.themeMode;
@@ -371,13 +487,13 @@ function renderThemeButton() {
 }
 
 /** 线路在当前主题下的显示色：白天浅底图上压暗一点才看得清 */
-function displayColor(line) {
+function displayColor(line: Line): string {
   return adaptColorForTheme(line.color, state.theme);
 }
 
 /* ---------------- 地图 ---------------- */
 
-const mapView = createMapView(els.map, {
+const mapView: MapViewAPI = createMapView(els.map, {
   onLineClick: (key) => {
     selectLine(key);
     // 移动端在地图上点线路后自动收起面板，直接看高亮线路
@@ -405,11 +521,11 @@ const mapView = createMapView(els.map, {
 // 调试句柄：控制台可用 __nearbyBus.mapView / __nearbyBus.state 检查状态
 window.__nearbyBus = { mapView, theme: themeController, get state() { return state; } };
 
-function hideTip() {
+function hideTip(): void {
   els.tip.hidden = true;
 }
 
-function placeTip(e) {
+function placeTip(e: { point?: { x: number; y: number }; clientX?: number; clientY?: number }): void {
   els.tip.hidden = false;
   const pad = 14;
   const tw = els.tip.offsetWidth;
@@ -424,9 +540,9 @@ function placeTip(e) {
   els.tip.style.top = `${Math.max(8, y)}px`;
 }
 
-let hoverInfo = null; // { id, type, key }
+let hoverInfo: { id: string; type: 'line' | 'stop'; key: string } | null = null;
 
-function handleHover(hit) {
+function handleHover(hit: HoverHit | null): void {
   if (!hit || state.pickMode || state.loading) {
     if (hoverInfo) {
       hoverInfo = null;
@@ -479,19 +595,19 @@ function handleHover(hit) {
   placeTip({ point: hit.point });
 }
 
-function resetHover() {
+function resetHover(): void {
   hoverInfo = null;
   hideTip();
 }
 
 /* ---------------- 数据加载 ---------------- */
 
-function getDemo() {
+function getDemo(): DemoData | null {
   const d = window.__NEARBY_BUS_DEMO__;
   return d && d.raw && d.meta ? d : null;
 }
 
-function demoCovers(lat, lon, radius) {
+function demoCovers(lat: number, lon: number, radius: number): boolean {
   const d = getDemo();
   return (
     !!d &&
@@ -502,7 +618,7 @@ function demoCovers(lat, lon, radius) {
 }
 
 /** 取消进行中的区域加载（切换选择 / 换初始点 / 点取消时调用） */
-function abortLive() {
+function abortLive(): void {
   loadSeq++;
   loadingKey = null;
   if (!state.loading) return;
@@ -513,7 +629,7 @@ function abortLive() {
 }
 
 /** 把 raw 数据按某个区域圆心/半径构建成可显示模型（附带配色与偏移） */
-function makeRecord(anchor, raw, source) {
+function makeRecord(anchor: { key: string; center: LatLon; radius: number }, raw: RawData, source: SourceInfo): AreaRecord {
   const model = buildModel(raw, {
     lat: anchor.center.lat,
     lon: anchor.center.lon,
@@ -530,8 +646,8 @@ function makeRecord(anchor, raw, source) {
     line.color = state.lineColors.get(line.key) || colors.get(line.key) || '#64748b';
     state.lineColors.set(line.key, line.color);
     // 同名的双向站台只算一个“站”用于列表展示与计数（地图上仍画全部站台）
-    const seen = new Set();
-    const keys = [];
+    const seen = new Set<string>();
+    const keys: string[] = [];
     for (const k of line.stopKeys) {
       const name = stopByKey.get(k)?.name ?? k;
       if (seen.has(name)) continue;
@@ -544,21 +660,26 @@ function makeRecord(anchor, raw, source) {
   return { key: anchor.key, center: { ...anchor.center }, radius: anchor.radius, raw, source, model };
 }
 
-function anchorFor(center, radius) {
+function anchorFor(center: LatLon, radius: number): { key: string; center: LatLon; radius: number } {
   const c = { lat: center.lat, lon: center.lon };
   return { key: areaKey(c, radius), center: c, radius };
 }
 
 /** 内置示例 / 已缓存的区域数据：直接写入区域结果池（纯数据，不碰地图） */
-function seedRecord(center, radius, raw, source) {
+function seedRecord(center: LatLon, radius: number, raw: RawData, source: SourceInfo): AreaRecord {
   const anchor = anchorFor(center, radius);
   const rec = makeRecord(anchor, raw, source);
   state.areaStore.set(anchor.key, rec);
   return rec;
 }
 
-function seedCityRecord(center, radius, city, record) {
-  const source = {
+function seedCityRecord(
+  center: LatLon,
+  radius: number,
+  city: { id: string; label: string },
+  record: CityCacheEntry,
+): AreaRecord {
+  const source: SourceInfo = {
     kind: 'city',
     label: city.label,
     cityId: city.id,
@@ -571,7 +692,7 @@ function seedCityRecord(center, radius, city, record) {
   return seedRecord(center, radius, record.res.data, source);
 }
 
-function demoSource(d) {
+function demoSource(d: DemoData): SourceInfo {
   return {
     kind: 'demo',
     label: d.meta.label,
@@ -581,13 +702,17 @@ function demoSource(d) {
   };
 }
 
-const pointCacheKey = (lat, lon, radius) => `q:${lat.toFixed(5)},${lon.toFixed(5)},${radius}`;
+const pointCacheKey = (lat: number, lon: number, radius: number) =>
+  `q:${lat.toFixed(5)},${lon.toFixed(5)},${radius}`;
 
 /**
  * 加载一个推导出来的区域（初始点 / 某个选中站点）。
  * 只负责往 areaStore 写结果；地图显示什么始终由 reconcile 从 areaStore 推导。
  */
-async function loadArea(anchor, { force = false } = {}) {
+async function loadArea(
+  anchor: { key: string; center: LatLon; radius: number } | null | undefined,
+  { force = false } = {},
+): Promise<void> {
   if (!anchor) return;
   if (loadingKey === anchor.key && !force) return;
   abortLive();
@@ -621,7 +746,7 @@ async function loadArea(anchor, { force = false } = {}) {
         return;
       }
     }
-    const hit = await cacheGet(cacheKey, CACHE_TTL_MS);
+    const hit = await cacheGet<PointCacheEntry>(cacheKey, CACHE_TTL_MS);
     if (seq !== loadSeq) return;
     if (hit?.res?.data) {
       seedRecord(center, radius, hit.res.data, {
@@ -643,8 +768,8 @@ async function loadArea(anchor, { force = false } = {}) {
   renderAll();
 
   try {
-    let data;
-    let source;
+    let data: RawData;
+    let source: SourceInfo;
     if (city) {
       const res = await queryCityOverpass({
         city,
@@ -661,7 +786,7 @@ async function loadArea(anchor, { force = false } = {}) {
       const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
       // 压缩后再写入本机：全城数据里几何占大头，紧凑格式约省 55–60% 存储
       data = compactRaw(res.data);
-      const value = {
+      const value: CityCacheValue = {
         res: {
           data,
           summary: summarizeRaw(data),
@@ -713,16 +838,19 @@ async function loadArea(anchor, { force = false } = {}) {
     if (seq !== loadSeq) return;
     endLoading(loading);
     loadingKey = null;
-    if (err?.name === 'AbortError') {
+    if (err instanceof Error && err.name === 'AbortError') {
       renderAll();
       return;
     }
-    state.error = { message: err?.message || String(err), kind: city ? 'city' : 'point' };
+    state.error = {
+      message: (err instanceof Error ? err.message : String(err)) || String(err),
+      kind: city ? 'city' : 'point',
+    };
     renderAll();
   }
 }
 
-function loadDemo({ initial = false } = {}) {
+function loadDemo({ initial = false } = {}): boolean {
   const d = getDemo();
   if (!d) return false;
   abortLive();
@@ -740,17 +868,21 @@ function loadDemo({ initial = false } = {}) {
   return true;
 }
 
-function endLoading(loading) {
+function endLoading(loading: LoadingState): void {
   if (state.loading === loading) state.loading = null;
   clearInterval(loading.tickTimer);
 }
 
-function startLoading(kind, cityId = null, areaKey = null) {
+function startLoading(
+  kind: 'city' | 'point',
+  cityId: string | null = null,
+  areaKeyValue: string | null = null,
+): LoadingState {
   const controller = new AbortController();
-  const loading = {
+  const loading: LoadingState = {
     kind,
     cityId,
-    areaKey,
+    areaKey: areaKeyValue,
     controller,
     startedAt: performance.now(),
     mirror: null,
@@ -774,23 +906,23 @@ function startLoading(kind, cityId = null, areaKey = null) {
  * 不对“上一次计算结果”做追加 / 删除，也不保存选择之外的隐藏状态。
  */
 
-function sameModelList(a, b) {
+function sameModelList(a: Model[] | null, b: Model[] | null): boolean {
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
-function findStopInfo(key) {
+function findStopInfo(key: string): StopInfo | null {
   return state.stopInfoByKey.get(key) || state.stopByKey.get(key) || state.alongStopByKey.get(key) || null;
 }
 
-function syncDerived(models, records) {
+function syncDerived(models: Model[], records: AreaRecord[]): void {
   state.models = models;
   const last = models[models.length - 1] || null;
   state.model = last;
   state.source = records.length ? records[records.length - 1].source : null;
 
-  const lineByKey = new Map();
+  const lineByKey = new Map<string, Line>();
   for (const rec of state.areaStore.values()) {
     for (const l of rec.model?.lines || []) {
       if (!lineByKey.has(l.key)) lineByKey.set(l.key, l);
@@ -801,8 +933,8 @@ function syncDerived(models, records) {
 
   state.stopByKey = new Map((last?.stops || []).map((s) => [s.key, s]));
 
-  const info = new Map();
-  const along = new Map();
+  const info = new Map<string, StopInfo>();
+  const along = new Map<string, StopInfo>();
   for (const m of models) {
     for (const s of m.stops) info.set(s.key, s);
     for (const l of m.lines) {
@@ -818,11 +950,11 @@ function syncDerived(models, records) {
   state.stopInfoByKey = info;
 }
 
-function selectionData() {
+function selectionData(): { lines: string[]; stops: string[]; cand: string[] } {
   const lines = selLines();
   const stops = selStops();
   const top = selTop();
-  let cand = [];
+  let cand: string[] = [];
   if (top?.kind === 'stop') {
     const st = findStopInfo(top.key);
     cand = st?.lines || [];
@@ -834,7 +966,11 @@ function selectionData() {
  * 把「初始点 + 选择栈」同步成地图 / 列表 / 视角。
  * 所有状态变化（选线路、选站、切层级、改半径、换位置、加载完成）都只调用它。
  */
-function reconcile({ animate = true, keepZoom = false, force = false } = {}) {
+function reconcile({
+  animate = true,
+  keepZoom = false,
+  force = false,
+}: { animate?: boolean; keepZoom?: boolean; force?: boolean } = {}): void {
   state.error = null;
   state.hint = '';
   const anchors = deriveAnchors(state.origin, state.selStack);
@@ -843,7 +979,7 @@ function reconcile({ animate = true, keepZoom = false, force = false } = {}) {
   // 正在加载的区域已不在推导结果里（被替换 / 清掉了）：取消它
   if (loadingKey && !activeKeys.has(loadingKey)) abortLive();
 
-  const records = [];
+  const records: AreaRecord[] = [];
   for (const a of anchors) {
     const rec = state.areaStore.get(a.key);
     if (rec) records.push(rec);
@@ -862,7 +998,7 @@ function reconcile({ animate = true, keepZoom = false, force = false } = {}) {
   }
 
   if (active) {
-    const scene = { lat: active.center.lat, lon: active.center.lon, radius: state.radius };
+    const scene: Scene = { lat: active.center.lat, lon: active.center.lon, radius: state.radius };
     const prev = state.viewScene;
     const changed =
       !prev ||
@@ -888,7 +1024,7 @@ function reconcile({ animate = true, keepZoom = false, force = false } = {}) {
 }
 
 /** 换初始点 / 改半径：清空选择与当前区域结果池，从新的初始点重新推导 */
-function restartAt(center, { animate = true, force = false } = {}) {
+function restartAt(center: LatLon, { animate = true, force = false } = {}): void {
   abortLive();
   state.error = null;
   state.hint = '';
@@ -902,12 +1038,12 @@ function restartAt(center, { animate = true, force = false } = {}) {
 }
 
 /** 半径变化后以当前生效中心重新出结果（城市缓存/示例/按点缓存优先，均无则实时查询） */
-function refreshRadius({ animate = true } = {}) {
+function refreshRadius({ animate = true } = {}): void {
   return restartAt(state.center, { animate });
 }
 
 /** 重试当前失败的区域；没有缺失区域时按刷新处理 */
-function retryQuery() {
+function retryQuery(): void {
   const anchors = deriveAnchors(state.origin, state.selStack);
   const missing = anchors.filter((a) => !state.areaStore.has(a.key));
   if (!missing.length) return restartAt(state.center, { force: true });
@@ -915,14 +1051,14 @@ function retryQuery() {
 }
 
 /** 统一查询入口：force=true 忽略缓存 / 重新下载（页脚「更新数据」） */
-function runQuery({ force = false } = {}) {
+function runQuery({ force = false } = {}): void {
   if (force) return restartAt(state.center, { animate: true, force: true });
   return reconcile({ animate: true, keepZoom: false });
 }
 
 /* ---------------- 选择 / 交互 ---------------- */
 
-function scrollRowIntoView(selector) {
+function scrollRowIntoView(selector: string): void {
   requestAnimationFrame(() => {
     try {
       els.list.querySelector(selector)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -932,7 +1068,8 @@ function scrollRowIntoView(selector) {
   });
 }
 
-const sel = (key) => (window.CSS?.escape ? CSS.escape(key) : String(key).replace(/"/g, '\\"'));
+const sel = (key: string) =>
+  (window as { CSS?: typeof CSS }).CSS?.escape ? CSS.escape(key) : String(key).replace(/"/g, '\\"');
 
 /* ---------------- 多级选择栈 ----------------
  *
@@ -941,16 +1078,18 @@ const sel = (key) => (window.CSS?.escape ? CSS.escape(key) : String(key).replace
  * 选新条目时替换同层并清掉更深层，地图区域再由 deriveAnchors 从栈重新推导。
  */
 
-const selectionLookup = {
+const selectionLookup: SelectionLookup = {
   getLine: (key) => mapView.getLine(key) || state.lineByKey.get(key) || null,
   getStop: (key) => findStopInfo(key),
 };
 
-const selLines = () => state.selStack.filter((s) => s.kind === 'line').map((s) => s.key);
-const selStops = () => state.selStack.filter((s) => s.kind === 'stop').map((s) => s.key);
-const selTop = () => state.selStack[state.selStack.length - 1] || null;
+const selLines = (): string[] =>
+  state.selStack.filter((s) => s.kind === 'line').map((s) => s.key);
+const selStops = (): string[] =>
+  state.selStack.filter((s) => s.kind === 'stop').map((s) => s.key);
+const selTop = (): SelectionItem | null => state.selStack[state.selStack.length - 1] || null;
 
-function syncSelFields() {
+function syncSelFields(): void {
   const lines = selLines();
   const stops = selStops();
   state.selectedLine = lines.length ? lines[lines.length - 1] : null;
@@ -958,7 +1097,7 @@ function syncSelFields() {
 }
 
 /** 选中之后统一处理：重算派生视图（地图 / 列表 / 视角）→ 滚动到最新那行 */
-function afterSelect() {
+function afterSelect(): void {
   reconcile({ animate: true, keepZoom: true });
   const top = selTop();
   if (top?.kind === 'line') scrollRowIntoView(`[data-line="${sel(top.key)}"]`);
@@ -969,7 +1108,7 @@ function afterSelect() {
  * 选中一条线路：已经选过就切回那一层（更深清掉），
  * 否则按层级规则放进该在的那一层并清掉更深的层。
  */
-function selectLine(key) {
+function selectLine(key: string): void {
   if (!state.model || state.loading) return;
   state.selStack = placeSelection(state.selStack, { kind: 'line', key }, selectionLookup);
   state.tab = 'lines';
@@ -980,11 +1119,11 @@ function selectLine(key) {
  * 选中一个站点：站点坐标随条目记下；如果它落在当前生效范围之外，
  * reconcile 推导出新的锚点区域并加载，加载完成自动成为当前区域。
  */
-function selectStop(key) {
+function selectStop(key: string): void {
   if (!state.model || state.loading) return;
   const st = findStopInfo(key);
   if (!st) return;
-  const item = { kind: 'stop', key, lat: st.lat, lon: st.lon };
+  const item: SelectionItem = { kind: 'stop', key, lat: st.lat, lon: st.lon };
   const before = deriveAnchors(state.origin, state.selStack);
   state.selStack = placeSelection(state.selStack, item, selectionLookup);
   state.tab = 'stops';
@@ -997,7 +1136,7 @@ function selectStop(key) {
   afterSelect();
 }
 
-function clearSelection() {
+function clearSelection(): void {
   if (!state.selStack.length) return;
   state.selStack = [];
   afterSelect();
@@ -1005,14 +1144,14 @@ function clearSelection() {
 
 /* ---------------- 沿途站点：选中后自动决定是否跳过去重搜 ---------------- */
 
-function onAlongStopClick(st) {
+function onAlongStopClick(st: { key: string } | null | undefined): void {
   if (!st) return;
   selectStop(st.key);
 }
 
 /** 把地图缩放到这条线路已绘出的站点（含半径外的），方便在图上点选 */
-function fitLineStops(line) {
-  const pts = [];
+function fitLineStops(line: Line): void {
+  const pts: Array<{ lon: number; lat: number }> = [];
   for (const d of line.dirs) {
     for (const st of d.allStops || []) {
       if (st.drawn === false) continue;
@@ -1024,12 +1163,13 @@ function fitLineStops(line) {
   toast('地图已缩放到这条线路的站点，点小圆点可以跳过去重搜');
 }
 
-function setPickMode(on, { keepSheet = false } = {}) {
+function setPickMode(on: boolean, { keepSheet = false } = {}): void {
   const was = state.pickMode;
   state.pickMode = !!on;
   mapView.setPickMode(state.pickMode);
   els.btnPick.setAttribute('aria-pressed', state.pickMode ? 'true' : 'false');
-  els.btnPick.querySelector('span').textContent = state.pickMode ? '点击地图…' : '地图选点';
+  const span = els.btnPick.querySelector('span');
+  if (span) span.textContent = state.pickMode ? '点击地图…' : '地图选点';
   if (state.pickMode) {
     toast('点击地图任意位置，查询该点半径内的公交线网（Esc 取消）');
     // 选点时要能点到整张地图：移动端先收起底部面板
@@ -1047,7 +1187,7 @@ function setPickMode(on, { keepSheet = false } = {}) {
 }
 
 let toastTimer = 0;
-function toast(msg, kind = 'info', ms = 3600) {
+function toast(msg: string, kind: 'info' | 'error' = 'info', ms = 3600): void {
   clearTimeout(toastTimer);
   els.toast.textContent = msg;
   els.toast.className = `toast${kind === 'error' ? ' error' : ''}`;
@@ -1065,7 +1205,7 @@ const REFRESH_CONFIRM_MS = 4000;
 let refreshArmed = false;
 let refreshTimer = 0;
 
-function setRefreshArmed(on) {
+function setRefreshArmed(on: boolean): void {
   refreshArmed = !!on;
   clearTimeout(refreshTimer);
   refreshTimer = 0;
@@ -1084,7 +1224,7 @@ function setRefreshArmed(on) {
  * 定位：返回 Promise<boolean>（是否拿到位置）
  * silent=true 用于启动时自动定位——不弹提示框式 toast，失败时才给一句说明。
  */
-function locateMe({ silent = false } = {}) {
+function locateMe({ silent = false } = {}): Promise<boolean> {
   return new Promise((resolve) => {
     if (!navigator.geolocation) {
       if (!silent) toast('当前浏览器不支持定位，请用「地图选点」。', 'error');
@@ -1124,7 +1264,7 @@ function locateMe({ silent = false } = {}) {
         state.locating = false;
         els.btnLocate.disabled = false;
         els.btnLocate.classList.remove('is-busy');
-        const hint = {
+        const hint: Record<number, string> = {
           1: '定位权限被拒绝：请在地址栏允许位置权限',
           2: '暂时拿不到位置信息',
           3: '定位超时',
@@ -1141,7 +1281,7 @@ function locateMe({ silent = false } = {}) {
 
 /* ---------------- 渲染：统计 / 标签 ---------------- */
 
-function stat(value, label) {
+function stat(value: number | null | undefined, label: string): HTMLElement {
   return h(
     'div',
     { class: `stat${value ? '' : ' is-zero'}` },
@@ -1150,7 +1290,7 @@ function stat(value, label) {
   );
 }
 
-function renderStats() {
+function renderStats(): void {
   const s = state.model?.stats;
   els.stats.replaceChildren(
     stat(s?.stopCount, '半径内站点'),
@@ -1159,12 +1299,12 @@ function renderStats() {
   );
 }
 
-function renderTabs() {
-  const counts = {
+function renderTabs(): void {
+  const counts: Record<'lines' | 'stops', number> = {
     lines: state.model?.lines.length ?? 0,
     stops: state.model?.stops.length ?? 0,
   };
-  const tab = (id, label) =>
+  const tab = (id: 'lines' | 'stops', label: string) =>
     h(
       'button',
       {
@@ -1188,7 +1328,7 @@ function renderTabs() {
 
 /* ---------------- 渲染：提示区 ---------------- */
 
-function renderNotice() {
+function renderNotice(): void {
   const { loading, error, hint } = state;
 
   if (loading) {
@@ -1272,7 +1412,7 @@ function renderNotice() {
 
 /* ---------------- 渲染：列表 ---------------- */
 
-function emptyState({ art = 'bus', title, desc }) {
+function emptyState({ art = 'bus', title, desc }: { art?: string; title: string; desc?: string }): HTMLElement {
   return h(
     'div',
     { class: 'empty' },
@@ -1282,7 +1422,7 @@ function emptyState({ art = 'bus', title, desc }) {
   );
 }
 
-function skeleton() {
+function skeleton(): HTMLElement {
   return h(
     'div',
     { class: 'skeleton', 'aria-hidden': 'true' },
@@ -1290,7 +1430,7 @@ function skeleton() {
   );
 }
 
-function lineSubtitle(line) {
+function lineSubtitle(line: Line): string {
   const dirs = [...new Set(line.dirs.map((d) => d.dir).filter(Boolean))];
   if (!dirs.length) return `${line.dirs.length} 个方向 · 无起终点标注`;
   if (dirs.length === 1) return dirs[0];
@@ -1303,8 +1443,8 @@ function lineSubtitle(line) {
   return `${dirs.slice(0, 2).join(' · ')} 等 ${dirs.length} 个方向`;
 }
 
-function renderLineDetail(line) {
-  const nodes = [];
+function renderLineDetail(line: Line): HTMLElement {
+  const nodes: Array<HTMLElement | null> = [];
   const dirTexts = [...new Set(line.dirs.map((d) => d.dir).filter(Boolean))];
   if (dirTexts.length) {
     nodes.push(
@@ -1338,7 +1478,7 @@ function renderLineDetail(line) {
               class: 'link-btn',
               type: 'button',
               title: '把地图缩放到这条线路的全部站点',
-              onClick: (e) => {
+              onClick: (e: MouseEvent) => {
                 e.stopPropagation();
                 fitLineStops(line);
               },
@@ -1364,7 +1504,7 @@ function renderLineDetail(line) {
                     title: st.inRadius
                       ? `${st.name || '未命名站点'} · 距中心 ${st.dist} m`
                       : `${st.name || '未命名站点'} · 距中心 ${st.dist} m · 点一下跳过去按当前半径重搜`,
-                    onClick: (e) => {
+                    onClick: (e: MouseEvent) => {
                       e.stopPropagation();
                       onAlongStopClick(st);
                     },
@@ -1431,8 +1571,9 @@ function renderLineDetail(line) {
   return h('div', { class: 'line-detail' }, nodes);
 }
 
-function renderLinesTab() {
+function renderLinesTab(): HTMLElement | DocumentFragment {
   const { model } = state;
+  if (!model) return h('div');
   if (!model.stops.length) {
     return emptyState({
       art: 'bus',
@@ -1450,7 +1591,7 @@ function renderLinesTab() {
 
   const frag = document.createDocumentFragment();
   const selLineKeys = new Set(selLines());
-  const topKey = selTop()?.kind === 'line' ? selTop().key : null;
+  const topKey = selTop()?.kind === 'line' ? selTop()?.key : null;
   for (const line of model.lines) {
     const selected = selLineKeys.has(line.key);
     const expanded = topKey === line.key;
@@ -1499,8 +1640,9 @@ function renderLinesTab() {
   return frag;
 }
 
-function renderStopsTab() {
+function renderStopsTab(): HTMLElement | DocumentFragment {
   const { model } = state;
+  if (!model) return h('div');
   if (!model.stops.length) {
     return emptyState({
       art: 'pin',
@@ -1510,11 +1652,15 @@ function renderStopsTab() {
   }
   const frag = document.createDocumentFragment();
   const selStopKeys = new Set(selStops());
-  const pickedStops = selStops().map((k) => findStopInfo(k)).filter(Boolean);
+  const pickedStops = selStops()
+    .map((k) => findStopInfo(k))
+    .filter((s): s is StopInfo => Boolean(s));
   if (pickedStops.length) {
     const last = pickedStops[pickedStops.length - 1];
     // 该站服务的线路：点一条就叠加成下一层（线路 → 站 → 线路 → …）
-    const serving = (last.lines || []).map((k) => state.lineByKey.get(k)).filter(Boolean);
+    const serving = (last.lines || [])
+      .map((k) => state.lineByKey.get(k))
+      .filter((l): l is Line => Boolean(l));
     frag.append(
       h(
         'div',
@@ -1537,7 +1683,7 @@ function renderStopsTab() {
                     class: 'stop-chip',
                     type: 'button',
                     title: `叠加这条线路：${l.title}`,
-                    onClick: (e) => {
+                    onClick: (e: MouseEvent) => {
                       e.stopPropagation();
                       selectLine(l.key);
                     },
@@ -1601,7 +1747,7 @@ function renderStopsTab() {
   return frag;
 }
 
-function renderList() {
+function renderList(): void {
   if (state.loading) {
     els.list.replaceChildren(skeleton());
     return;
@@ -1619,7 +1765,7 @@ function renderList() {
  * 顶部的选择链：线路 → 站 → 线路 → …
  * 点某一层就切回那一层（它更深的选择会被清掉）。
  */
-function renderSelChain() {
+function renderSelChain(): void {
   const box = els.selChain;
   if (!box) return;
   const stack = state.selStack;
@@ -1635,7 +1781,10 @@ function renderSelChain() {
     const stop = isLine ? null : findStopInfo(item.key);
     const label = isLine ? line?.badge ?? '线路' : stop?.name || '未命名站点';
     const isGhost = isLine && !line;
-    const dot = isLine && line ? h('i', { class: 'chain-dot', style: { background: line.color || displayColor(line) } }) : null;
+    const dot =
+      isLine && line
+        ? h('i', { class: 'chain-dot', style: { background: line.color || displayColor(line) } })
+        : null;
     return h(
       'span',
       {
@@ -1686,7 +1835,7 @@ function renderSelChain() {
 
 /* ---------------- 渲染：状态栏 / 页脚 ---------------- */
 
-function sourceText() {
+function sourceText(): string {
   if (state.loading) {
     return state.loading.kind === 'city' ? '正在下载城市公交数据…' : '正在查询 Overpass 实时数据…';
   }
@@ -1713,10 +1862,10 @@ function sourceText() {
   if (s.kind === 'cache') {
     return `本地缓存 · ${s.mirror || 'overpass'} · 采集 ${fmtTime(s.capturedAt)} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
   }
-  return `实时查询 · ${s.mirror} · 用时 ${(s.elapsedMs / 1000).toFixed(1)} 秒 · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
+  return `实时查询 · ${s.mirror} · 用时 ${((s.elapsedMs ?? 0) / 1000).toFixed(1)} 秒 · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
 }
 
-function syncControls() {
+function syncControls(): void {
   updateRadiusUI();
   els.coord.replaceChildren(
     h('span', {}, `中心 ${state.center.lat.toFixed(5)}, ${state.center.lon.toFixed(5)}`),
@@ -1739,7 +1888,7 @@ function syncControls() {
   els.footSource.title = src;
 }
 
-function renderAll() {
+function renderAll(): void {
   renderNotice();
   renderSelChain();
   renderStats();
@@ -1751,7 +1900,7 @@ function renderAll() {
 
 /* ---------------- 事件绑定 ---------------- */
 
-function bindEvents() {
+function bindEvents(): void {
   els.btnLocate.addEventListener('click', () => locateMe());
 
   els.btnSheet.addEventListener('click', () => {
@@ -1777,7 +1926,7 @@ function bindEvents() {
   // 点别处就取消待确认状态
   document.addEventListener('pointerdown', (e) => {
     if (!refreshArmed) return;
-    if (els.btnRefresh?.contains(e.target)) return;
+    if (els.btnRefresh?.contains(e.target as Node | null)) return;
     setRefreshArmed(false);
   });
 
@@ -1828,7 +1977,7 @@ function bindEvents() {
 
 /* ---------------- 启动 ---------------- */
 
-async function boot() {
+async function boot(): Promise<void> {
   bindEvents();
   // 底图开关：恢复上次的选择（默认显示底图）
   setBasemapVisible(loadBasemapPref());

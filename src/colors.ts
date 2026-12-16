@@ -10,25 +10,42 @@
  *   3. 输入顺序无关、结果确定：同一片区域的配色每次打开都稳定，不会刷新一次变一次。
  */
 
+interface Oklab {
+  L: number;
+  a: number;
+  b: number;
+}
+
+interface Oklch {
+  L: number;
+  C: number;
+  h: number;
+}
+
+interface PoolColor extends Oklab {
+  hex: string;
+  hue: number;
+}
+
 const L_LEVELS = [0.55, 0.6, 0.66, 0.71];
 const C_LEVELS = [0.085, 0.13, 0.17];
 const HUE_STEP = 5;
 
-function srgbFromLinear(c) {
+function srgbFromLinear(c: number): number {
   return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
 }
 
-function srgbToLinear(c) {
+function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
 /** OKLCH → OKLab */
-function oklchToOklab(L, C, hueDeg) {
+function oklchToOklab(L: number, C: number, hueDeg: number): Oklab {
   const h = (hueDeg * Math.PI) / 180;
   return { L, a: C * Math.cos(h), b: C * Math.sin(h) };
 }
 
-function oklabToLinear({ L, a, b }) {
+function oklabToLinear({ L, a, b }: Oklab): { r: number; g: number; b: number } {
   const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
   const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
   const s_ = L - 0.0894841775 * a - 1.291485548 * b;
@@ -43,33 +60,33 @@ function oklabToLinear({ L, a, b }) {
 }
 
 /** OKLab → #rrggbb；超出 sRGB 色域返回 null */
-function oklabToHex(lab) {
+function oklabToHex(lab: Oklab): string | null {
   const { r, g, b } = oklabToLinear(lab);
   const eps = 0.002;
   if (r < -eps || g < -eps || b < -eps || r > 1 + eps || g > 1 + eps || b > 1 + eps) return null;
-  const hex = (c) => {
+  const hex = (c: number) => {
     const v = Math.round(Math.min(1, Math.max(0, srgbFromLinear(c))) * 255);
     return v.toString(16).padStart(2, '0');
   };
   return `#${hex(r)}${hex(g)}${hex(b)}`;
 }
 
-export function oklchToHex(L, C, hueDeg) {
+export function oklchToHex(L: number, C: number, hueDeg: number): string | null {
   return oklabToHex(oklchToOklab(L, C, hueDeg));
 }
 
 /** OKLab 欧氏距离 ×100（近似人眼可感知的 ΔE） */
-function labDistance(p, q) {
+function labDistance(p: Oklab, q: Oklab): number {
   return Math.hypot(p.L - q.L, p.a - q.a, p.b - q.b) * 100;
 }
 
-let poolCache = null;
+let poolCache: PoolColor[] | null = null;
 
 /** 候选色网格（去重、去色域外），按固定顺序排列，保证结果确定 */
-function buildPool() {
+function buildPool(): PoolColor[] {
   if (poolCache) return poolCache;
-  const pool = [];
-  const seen = new Set();
+  const pool: PoolColor[] = [];
+  const seen = new Set<string>();
   for (let hue = 0; hue < 360; hue += HUE_STEP) {
     for (const L of L_LEVELS) {
       for (const C of C_LEVELS) {
@@ -89,10 +106,10 @@ function buildPool() {
  * 生成 n 个两两尽量远的候选色（最远点采样，确定性）。
  * 第一个色固定取“鲜亮橙红”（色相 25° 附近、L≈0.64、C≈0.17），保证调色板起点观感好。
  */
-export function makeCandidates(n) {
+export function makeCandidates(n: number): PoolColor[] {
   const pool = buildPool();
-  const used = new Array(pool.length).fill(false);
-  const chosen = [];
+  const used = new Array<boolean>(pool.length).fill(false);
+  const chosen: PoolColor[] = [];
   if (n <= 0) return chosen;
 
   let start = 0;
@@ -133,37 +150,40 @@ export function makeCandidates(n) {
 }
 
 /**
- * @param {string[]} keys 线路 key
- * @param {Map<string, Set<string>>} conflicts 冲突图
- * @returns {Map<string, string>} key → #rrggbb
+ * @param keys 线路 key
+ * @param conflicts 冲突图
+ * @returns key → #rrggbb
  */
-export function assignColors(keys, conflicts) {
+export function assignColors(
+  keys: Iterable<string>,
+  conflicts?: Map<string, Set<string>>,
+): Map<string, string> {
   const list = [...keys];
   const n = list.length;
-  const result = new Map();
+  const result = new Map<string, string>();
   if (n === 0) return result;
 
   const candidates = makeCandidates(n);
-  const degree = (k) => conflicts?.get(k)?.size ?? 0;
+  const degree = (k: string) => conflicts?.get(k)?.size ?? 0;
   // 输入顺序无关：先按冲突度、再按 key 排序
   const order = list.sort(
     (a, b) => degree(b) - degree(a) || a.localeCompare(b, 'zh-Hans-CN', { numeric: true }),
   );
   const indexOf = new Map(order.map((k, i) => [k, i]));
-  const adj = order.map((k) =>
-    [...(conflicts?.get(k) ?? [])].map((nk) => indexOf.get(nk)).filter((v) => v !== undefined),
+  const adj: number[][] = order.map((k) =>
+    [...(conflicts?.get(k) ?? [])].map((nk) => indexOf.get(nk)).filter((v): v is number => v !== undefined),
   );
 
   // 目标距离：相邻线路希望至少差这么多（ΔE 口径）；线路多时很难全部达到，用罚分逼近
   const target = 24;
-  const penalty = (ci, cj) => {
+  const penalty = (ci: Oklab, cj: Oklab) => {
     const gap = target - labDistance(ci, cj);
     return gap > 0 ? gap * gap * gap : 0;
   };
 
   // 1) 贪心：按冲突度从高到低，每条线挑罚分最小的未用候选色
-  const assigned = new Array(n).fill(null);
-  const used = new Array(n).fill(false);
+  const assigned: Array<PoolColor | null> = new Array(n).fill(null);
+  const used = new Array<boolean>(n).fill(false);
   for (let idx = 0; idx < n; idx++) {
     let bestIndex = 0;
     let bestScore = Infinity;
@@ -171,7 +191,8 @@ export function assignColors(keys, conflicts) {
       if (used[i]) continue;
       let score = 0;
       for (const t of adj[idx]) {
-        if (assigned[t]) score += penalty(candidates[i], assigned[t]);
+        const at = assigned[t];
+        if (at) score += penalty(candidates[i], at);
       }
       if (score < bestScore - 1e-9) {
         bestScore = score;
@@ -186,22 +207,24 @@ export function assignColors(keys, conflicts) {
   //    线路极多时（城市级数据 1 km 半径可能上百条）限制轮数，避免 O(n²·邻接·轮数) 过于耗时。
   const maxIter = n <= 60 ? 400 : Math.max(10, Math.min(60, Math.floor(3600 / n)));
   for (let iter = 0; iter < maxIter; iter++) {
-    let best = null;
+    let best: { i: number; j: number; gain: number } | null = null;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
-        const ci = assigned[i];
-        const cj = assigned[j];
+        const ci = assigned[i] as PoolColor;
+        const cj = assigned[j] as PoolColor;
         let before = 0;
         let after = 0;
         for (const t of adj[i]) {
           if (t === j) continue;
-          before += penalty(ci, assigned[t]);
-          after += penalty(cj, assigned[t]);
+          const at = assigned[t] as PoolColor;
+          before += penalty(ci, at);
+          after += penalty(cj, at);
         }
         for (const t of adj[j]) {
           if (t === i) continue;
-          before += penalty(cj, assigned[t]);
-          after += penalty(ci, assigned[t]);
+          const at = assigned[t] as PoolColor;
+          before += penalty(cj, at);
+          after += penalty(ci, at);
         }
         const gain = before - after;
         if (gain > 1e-9 && (!best || gain > best.gain + 1e-12)) best = { i, j, gain };
@@ -211,14 +234,14 @@ export function assignColors(keys, conflicts) {
     [assigned[best.i], assigned[best.j]] = [assigned[best.j], assigned[best.i]];
   }
 
-  for (let i = 0; i < n; i++) result.set(order[i], assigned[i]);
-  return new Map([...result].map(([k, v]) => [k, v.hex]));
+  for (let i = 0; i < n; i++) result.set(order[i], (assigned[i] as PoolColor).hex);
+  return result;
 }
 
 /* ---------------- 主题化：同一套色相在不同底色下的明度微调 ---------------- */
 
 /** #rrggbb → OKLCH（解析失败返回 null） */
-export function hexToOklch(hex) {
+export function hexToOklch(hex: string): Oklch | null {
   const m = /^#?([0-9a-f]{6})$/i.exec(String(hex ?? '').trim());
   if (!m) return null;
   const n = parseInt(m[1], 16);
@@ -244,7 +267,7 @@ export function hexToOklch(hex) {
  * 白天底图偏亮，同样的明度会显得发灰，于是把明度压低、彩度略提，
  * 在浅色底上对比度约提升到 3:1，同时色相不变，线路之间仍然两两可分。
  */
-export function adaptColorForTheme(hex, theme) {
+export function adaptColorForTheme(hex: string, theme: string): string {
   if (theme !== 'day') return hex;
   const c = hexToOklch(hex);
   if (!c) return hex;

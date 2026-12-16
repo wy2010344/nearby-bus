@@ -13,9 +13,9 @@
 import { writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { queryOverpass } from '../src/overpass.js';
-import { buildModel, buildConflictGraph } from '../src/transit.js';
-import { assignColors } from '../src/colors.js';
+import { queryOverpass } from '../src/overpass.ts';
+import { buildModel, buildConflictGraph } from '../src/transit.ts';
+import { assignColors } from '../src/colors.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const [, , latArg, lonArg, radiusArg, ...labelParts] = process.argv;

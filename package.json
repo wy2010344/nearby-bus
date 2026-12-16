@@ -5,8 +5,16 @@
   "type": "module",
   "description": "附近公交线网：定位或选点，画出半径内所有公交站与经过线路，每条线路不重复配色叠在真实地图上",
   "scripts": {
-    "start": "node scripts/serve.mjs",
+    "build": "node scripts/build.mjs",
+    "watch": "node scripts/build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "dev": "npm run build && node scripts/serve.mjs",
+    "start": "npm run build && node scripts/serve.mjs",
     "snapshot": "node scripts/fetch-snapshot.mjs 25.0365 102.713 500 \"昆明 · 南屏街\"",
     "test": "node scripts/test-model.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }

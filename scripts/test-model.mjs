@@ -5,14 +5,14 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.js';
-import { buildCityQuery } from '../src/overpass.js';
-import { CITIES, findCity } from '../src/cities.js';
-import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '../src/colors.js';
-import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.js';
-import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.js';
-import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.js';
-import { areaKey, nextCandidates, placeSelection, deriveAnchors } from '../src/selection.js';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.ts';
+import { buildCityQuery } from '../src/overpass.ts';
+import { CITIES, findCity } from '../src/cities.ts';
+import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '../src/colors.ts';
+import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.ts';
+import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.ts';
+import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.ts';
+import { areaKey, nextCandidates, placeSelection, deriveAnchors } from '../src/selection.ts';
 import {
   isDayTime,
   resolveTheme,
@@ -21,7 +21,7 @@ import {
   THEME_MODES,
   DAY_START_HOUR,
   DAY_END_HOUR,
-} from '../src/theme.js';
+} from '../src/theme.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const raw = JSON.parse(await readFile(resolve(root, 'data/demo-raw.json'), 'utf8'));

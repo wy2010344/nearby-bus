@@ -5,3 +5,4 @@ node_modules/
 
 # 预览工具产生的临时文件
 docs/*.miora
+dist/

@@ -2,19 +2,26 @@
  * PWA：注册 Service Worker（离线外壳 + 瓦片缓存），并接管“安装到桌面”入口。
  * 任何一步失败都静默降级，不影响页面正常使用。
  */
-export function initPWA({ installTip } = {}) {
-  const btn = document.getElementById('btn-install');
+
+interface InstallPromptEvent extends Event {
+  prompt(): void;
+  userChoice: Promise<{ outcome?: string }>;
+}
+
+export function initPWA({ installTip }: { installTip?: (msg: string) => void } = {}): void {
+  const btn = document.getElementById('btn-install') as HTMLElement | null;
   const standalone = () =>
-    !!window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    !!window.matchMedia?.('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
   const ua = navigator.userAgent || '';
   const isIOS = /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
 
-  let deferred = null;
+  let deferred: InstallPromptEvent | null = null;
 
   // Android Chrome / 桌面 Chrome / Edge：浏览器认为可安装时触发
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
-    deferred = e;
+    deferred = e as InstallPromptEvent;
     if (btn && !standalone()) btn.hidden = false;
   });
 
@@ -87,7 +94,7 @@ export function initPWA({ installTip } = {}) {
 }
 
 /** 本地开发主机：不启用 PWA 缓存 */
-function isLocalDevHost() {
+function isLocalDevHost(): boolean {
   const host = location.hostname;
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1' || host.endsWith('.localhost');
 }

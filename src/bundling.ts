@@ -14,9 +14,10 @@
  *     把圆内的一段换成圆周圆弧绕过去：优先走原路径偏心的那一侧；近乎正穿圆心时，
  *     统一从行进方向的右侧绕过（屏幕坐标 y 向下，右侧 = (dy, −dx)），保证结果确定。
  *
- * 输入是 transit.js 的模型（line.segments / line.dirs[].segRange / line.offset / model.stops），
+ * 输入是 transit.ts 的模型（line.segments / line.dirs[].segRange / line.offset / model.stops），
  * 输出写到 line.renderSegments（一条方向一段折线），不改动原始 segments。
  */
+import type { Line, LonLat, Model, Stop } from './types.ts';
 
 export const BUNDLE_DEFAULTS = {
   reachPx: 16, // 集束区沿路径半长（屏幕像素）
@@ -27,29 +28,61 @@ export const BUNDLE_DEFAULTS = {
 
 const M_PER_DEG = 111195; // 地球半径 6371008.8 m 时每度约 111195 m
 const WORLD_M = 40075016.686;
-const round7 = (v) => Math.round(v * 1e7) / 1e7;
+const round7 = (v: number) => Math.round(v * 1e7) / 1e7;
+
+export type XY = [number, number];
+
+interface Projection {
+  toXY(lon: number, lat: number): XY;
+  toLL(x: number, y: number): XY;
+}
+
+interface PathPt {
+  x: number;
+  y: number;
+  stop?: Stop;
+}
+
+interface BundleNode {
+  s: number;
+  d: number;
+  stop: Stop;
+  stopXY: XY;
+}
+
+interface BundleContext {
+  proj: Projection;
+  mpp: number;
+  stops: Map<string, Stop>;
+  stopList: Stop[];
+  reach: number;
+  clear: number;
+  maxSnapM: number;
+  arcStepRad: number;
+  offsetsEnabled: boolean;
+}
 
 /** 当前纬度的地面分辨率（米/像素，MapLibre 512px 瓦片口径） */
-export function metersPerPixel(lat, zoom) {
+export function metersPerPixel(lat: number, zoom: number): number {
   return (WORLD_M * Math.cos((lat * Math.PI) / 180)) / (512 * 2 ** zoom);
 }
 
 /** 以 (lon0, lat0) 为原点的局部等距平面（米，x 向东、y 向北） */
-function makeProjection(lon0, lat0) {
+function makeProjection(lon0: number, lat0: number): Projection {
   const mx = M_PER_DEG * Math.cos((lat0 * Math.PI) / 180);
   const my = M_PER_DEG;
   return {
-    toXY: (lon, lat) => [(lon - lon0) * mx, (lat - lat0) * my],
-    toLL: (x, y) => [lon0 + x / mx, lat0 + y / my],
+    toXY: (lon: number, lat: number) => [(lon - lon0) * mx, (lat - lat0) * my],
+    toLL: (x: number, y: number) => [lon0 + x / mx, lat0 + y / my],
   };
 }
 
-const smoothstep = (x) => {
+const smoothstep = (x: number) => {
   const t = x <= 0 ? 0 : x >= 1 ? 1 : x;
   return t * t * (3 - 2 * t);
 };
 
-function cumulative(pts) {
+function cumulative(pts: XY[]): Float64Array {
   const cum = new Float64Array(pts.length);
   for (let i = 1; i < pts.length; i++) {
     cum[i] = cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
@@ -58,7 +91,7 @@ function cumulative(pts) {
 }
 
 /** 弧长 s 处的路径点（线性插值） */
-function pointAt(pts, cum, s) {
+function pointAt(pts: XY[], cum: Float64Array, s: number): XY {
   const n = pts.length;
   if (s <= 0) return [pts[0][0], pts[0][1]];
   const total = cum[n - 1];
@@ -81,11 +114,11 @@ function pointAt(pts, cum, s) {
  * 把点 p 投影到路径上，返回 { s: 弧长位置, d: 横向距离 }。
  * 只从弧长 minS 起往后找，保证同一方向的站点投影位置按行驶顺序单调不减。
  */
-function projectOnPath(p, pts, cum, minS) {
+function projectOnPath(p: XY, pts: XY[], cum: Float64Array, minS: number): { s: number; d: number } {
   const n = pts.length;
   const total = cum[n - 1];
   const from = Math.max(0, Math.min(minS, total));
-  let best = null;
+  let best: { s: number; d: number } | null = null;
   for (let i = 0; i < n - 1; i++) {
     const s0 = cum[i];
     const s1 = cum[i + 1];
@@ -112,8 +145,12 @@ function projectOnPath(p, pts, cum, minS) {
 }
 
 /** 把方向的若干段原始折线（段首尾相接）拼成一条，去掉连续重复点；返回局部平面坐标 */
-function concatDirectionPath(line, range, proj) {
-  const pts = [];
+function concatDirectionPath(
+  line: Line,
+  range: [number, number],
+  proj: Projection,
+): XY[] {
+  const pts: LonLat[] = [];
   for (let i = range[0]; i < range[1]; i++) {
     const seg = line.segments[i];
     if (!seg) continue;
@@ -131,7 +168,14 @@ function concatDirectionPath(line, range, proj) {
  *   - 集束区外：原始路径 + 并排偏移
  *   - 集束区内：向停靠站节点收拢（节点处恒等于站点坐标）
  */
-function buildDirectionPath(pts, cum, nodes, ox, oy, reach) {
+function buildDirectionPath(
+  pts: XY[],
+  cum: Float64Array,
+  nodes: BundleNode[],
+  ox: number,
+  oy: number,
+  reach: number,
+): PathPt[] {
   const total = cum[pts.length - 1];
   const k = nodes.length;
   const zones = nodes.map((nd, i) => {
@@ -144,7 +188,7 @@ function buildDirectionPath(pts, cum, nodes, ox, oy, reach) {
   });
 
   // 采样位置：全部原始顶点（集束区内可能还有拐弯）+ 各站的节点、集束区边界与平滑采样点
-  const samples = [];
+  const samples: Array<{ s: number; node?: number }> = [];
   for (let j = 0; j < pts.length; j++) samples.push({ s: cum[j] });
   const FRACS = [0.18, 0.36, 0.56, 0.76];
   for (let i = 0; i < k; i++) {
@@ -162,8 +206,8 @@ function buildDirectionPath(pts, cum, nodes, ox, oy, reach) {
   }
   samples.sort((a, b) => a.s - b.s);
 
-  const out = [];
-  const push = (x, y, stop) => {
+  const out: PathPt[] = [];
+  const push = (x: number, y: number, stop?: Stop) => {
     const last = out[out.length - 1];
     if (last && Math.hypot(last.x - x, last.y - y) < 1e-4) {
       if (stop && !last.stop) last.stop = stop;
@@ -201,15 +245,28 @@ function buildDirectionPath(pts, cum, nodes, ox, oy, reach) {
   return out;
 }
 
+interface CircleRun {
+  startSeg: number;
+  startT: number;
+  endSeg: number;
+  endT: number;
+}
+
 /**
  * 绕行：把折线 src 在圆（cx, cy, R）内的一段换成圆周圆弧。
  * 点对象保留附加字段（如 stop 引用）。结果确定：原路径偏心时走同一侧，近穿圆心时走行进方向右侧。
  */
-function bypassCircle(src, cx, cy, R, stepRad) {
+function bypassCircle(
+  src: PathPt[],
+  cx: number,
+  cy: number,
+  R: number,
+  stepRad: number,
+): PathPt[] {
   const n = src.length;
   if (n < 2) return src;
-  const runs = [];
-  let open = null;
+  const runs: CircleRun[] = [];
+  let open: CircleRun | null = null;
   for (let i = 0; i < n - 1; i++) {
     const a = src[i];
     const b = src[i + 1];
@@ -269,20 +326,20 @@ function bypassCircle(src, cx, cy, R, stepRad) {
   }
   if (!runs.length) return src;
 
-  const out = [];
-  const push = (pt) => {
+  const out: PathPt[] = [];
+  const push = (pt: PathPt) => {
     const last = out[out.length - 1];
     if (last && Math.hypot(last.x - pt.x, last.y - pt.y) < 1e-5) return;
     out.push(pt);
   };
-  const ptAt = (seg, t) => {
+  const ptAt = (seg: number, t: number): PathPt => {
     const a = src[seg];
     const b = src[seg + 1];
     if (t <= 1e-12) return { ...a };
     if (t >= 1 - 1e-12) return { ...b };
     return { ...a, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
   };
-  const toCircle = (pt, fx) => {
+  const toCircle = (pt: PathPt, fx: number): PathPt => {
     const d = Math.hypot(pt.x - cx, pt.y - cy);
     if (d >= R - 1e-9) return pt;
     const ux = d > 1e-9 ? (pt.x - cx) / d : fx;
@@ -315,8 +372,8 @@ function bypassCircle(src, cx, cy, R, stepRad) {
     const vy = mp.y - cy;
     const vm = Math.hypot(vx, vy);
     const midCcw = angA + ccw / 2;
-    let sideX;
-    let sideY;
+    let sideX: number;
+    let sideY: number;
     if (vm > 0.12 * R) {
       sideX = vx;
       sideY = vy;
@@ -324,7 +381,8 @@ function bypassCircle(src, cx, cy, R, stepRad) {
       sideX = B.y - A.y; // 屏幕 y 向下时行进方向 (dx,dy) 的右侧向量是 (dy, −dx)
       sideY = -(B.x - A.x);
     }
-    const delta = Math.cos(midCcw) * sideX + Math.sin(midCcw) * sideY >= 0 ? ccw : ccw - 2 * Math.PI;
+    const delta =
+      Math.cos(midCcw) * sideX + Math.sin(midCcw) * sideY >= 0 ? ccw : ccw - 2 * Math.PI;
 
     const steps = Math.max(2, Math.ceil(Math.abs(delta) / stepRad));
     for (let k = 1; k < steps; k++) {
@@ -342,12 +400,12 @@ function bypassCircle(src, cx, cy, R, stepRad) {
 }
 
 /** 生成一条线路的渲染几何：逐方向做“停靠收拢”，再对不停靠的站点做“过站绕行” */
-function buildLineGeometry(line, ctx) {
+function buildLineGeometry(line: Line, ctx: BundleContext): LonLat[][] {
   const { proj, stops, offsetsEnabled } = ctx;
   const px = offsetsEnabled && Array.isArray(line.offset) ? line.offset : [0, 0];
   const ox = (Number(px[0]) || 0) * ctx.mpp;
   const oy = -(Number(px[1]) || 0) * ctx.mpp; // 像素 y 向下 → 局部平面 y 向北
-  const out = [];
+  const out: LonLat[][] = [];
 
   for (const dir of line.dirs || []) {
     if (!dir.segRange || dir.segRange[1] <= dir.segRange[0]) continue;
@@ -358,7 +416,7 @@ function buildLineGeometry(line, ctx) {
     if (!(total > 1e-6)) continue;
 
     // 该方向停靠的半径内站点 → 按行驶顺序投影到路径
-    const nodes = [];
+    const nodes: BundleNode[] = [];
     let minS = 0;
     for (const sk of dir.stopKeys || []) {
       const st = stops.get(sk);
@@ -370,7 +428,7 @@ function buildLineGeometry(line, ctx) {
       minS = hit.s;
     }
 
-    let path = nodes.length
+    let path: PathPt[] = nodes.length
       ? buildDirectionPath(raw, cum, nodes, ox, oy, ctx.reach)
       : raw.map((p) => ({ x: p[0] + ox, y: p[1] + oy }));
     if (path.length < 2) continue;
@@ -403,28 +461,31 @@ function buildLineGeometry(line, ctx) {
     }
 
     // 转回经纬度：节点处回写站点原始坐标，其余按 1e-7 度取整
-    const seg = path.map((pt) =>
-      pt.stop ? [pt.stop.lon, pt.stop.lat] : proj.toLL(pt.x, pt.y).map(round7),
-    );
+    const seg: LonLat[] = path.map((pt) => {
+      if (pt.stop) return [pt.stop.lon, pt.stop.lat];
+      const ll = proj.toLL(pt.x, pt.y);
+      return [round7(ll[0]), round7(ll[1])];
+    });
     out.push(seg);
   }
   return out;
 }
 
+export type BundleOptions = Partial<typeof BUNDLE_DEFAULTS> & { offsets?: boolean };
+
 /**
  * 给模型里每条线路写入 renderSegments（按当前 zoom 的像素尺寸换算成米烘焙）。
  * 纯计算、结果只取决于 model 内容和 zoom；不改动 line.segments。
- * @param {any} model transit.js 的 buildModel 结果（line.offset 由 assignOffsets 填好）
- * @param {number} zoom 当前（或烘焙用）地图缩放级别
- * @param {Partial<typeof BUNDLE_DEFAULTS> & { offsets?: boolean }} [opts]
+ * @param model transit.ts 的 buildModel 结果（line.offset 由 assignOffsets 填好）
+ * @param zoom 当前（或烘焙用）地图缩放级别
  */
-export function bundleModel(model, zoom, opts = {}) {
+export function bundleModel<T extends Model>(model: T, zoom: number, opts: BundleOptions = {}): T {
   if (!model || !Array.isArray(model.lines)) return model;
   const cfg = { ...BUNDLE_DEFAULTS, ...opts };
   const lat0 = model.center?.lat ?? model.stops?.[0]?.lat ?? 0;
   const lon0 = model.center?.lon ?? model.stops?.[0]?.lon ?? 0;
   const mpp = metersPerPixel(lat0, Number.isFinite(zoom) ? zoom : 16);
-  const ctx = {
+  const ctx: BundleContext = {
     proj: makeProjection(lon0, lat0),
     mpp,
     stops: new Map((model.stops || []).map((s) => [s.key, s])),

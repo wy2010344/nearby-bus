@@ -3,24 +3,25 @@
  *
  * 为什么每条线路一个图层：同一路段常有多条公交线完全重叠，如果画在同一个图层里，
  * 只能看到最上层那一条的颜色。这里给每条线一个 GeoJSON 源 + 两个图层（白描边 + 彩色线）。
- * 共线并排偏移、站点集束（停靠线路收拢到站节点）与过站绕行都在 bundling.js 里烘焙进
+ * 共线并排偏移、站点集束（停靠线路收拢到站节点）与过站绕行都在 bundling.ts 里烘焙进
  * line.renderSegments（按当前 zoom 的像素尺寸换算成米），缩放结束后重算并刷新数据源。
  * 命中检测不依赖图层委托，而是按屏幕像素距离找最近的那条线。
  */
 import * as maplibregl from '../vendor/maplibre-gl.mjs';
-import { bundleModel } from './bundling.js';
-import { adaptColorForTheme } from './colors.js';
+import { bundleModel } from './bundling.ts';
+import { adaptColorForTheme } from './colors.ts';
+import type { AlongStop, Line, LonLat, Model, Scene, Stop, StopInfo } from './types.ts';
 
 const ACCENT = '#ff6a2b';
 
 // 底图样式：白天用浅色（Positron），夜间用深色（Dark）
-const STYLE_URLS = {
+const STYLE_URLS: Record<'day' | 'night', string> = {
   day: 'https://tiles.openfreemap.org/styles/positron',
   night: 'https://tiles.openfreemap.org/styles/dark',
 };
 
 // 底图兜底：OpenFreeMap 拉不到时依次退到 CARTO 栅格、OSM 标准栅格
-const RASTER_FALLBACKS = [
+const RASTER_FALLBACKS: Array<{ name: string; themes: Array<'day' | 'night'>; style: unknown }> = [
   {
     name: 'carto-light',
     themes: ['day'],
@@ -108,7 +109,7 @@ const OWN_LAYER_IDS = new Set([
   'center-halo',
   'center-dot',
 ]);
-const isOwnLayer = (id) => OWN_LAYER_IDS.has(id) || id.startsWith('nb-ln');
+const isOwnLayer = (id: string) => OWN_LAYER_IDS.has(id) || id.startsWith('nb-ln');
 
 const ICON_MAP = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/></svg>`;
 const ICON_MAP_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.6 9 4.2l6 2.4L21 4.2v13.2L15 19.8l-6-2.4L3 19.8z"/><path d="M9 4.2v13.2M15 6.6v13.2"/><path d="M3.6 20.4 20.4 3.6"/></svg>`;
@@ -125,17 +126,17 @@ const W_CAND = ['interpolate', ['linear'], ['zoom'], 11, 3.4, 14, 4.6, 17, 6.6];
 const W_SEL = ['interpolate', ['linear'], ['zoom'], 11, 2.8, 14, 4.4, 17, 6.6];
 const C_SEL = ['interpolate', ['linear'], ['zoom'], 11, 5.2, 14, 7.2, 17, 10.2];
 
-const emptyFC = () => ({ type: 'FeatureCollection', features: [] });
+const emptyFC = () => ({ type: 'FeatureCollection', features: [] as unknown[] });
 
 /** 沿途站点里「在当前范围之外」的标记（画得更小更淡） */
 const OUTSIDE = ['==', ['get', 'outside'], 1];
 
-function circleRing(lat, lon, radiusM, steps = 72) {
+function circleRing(lat: number, lon: number, radiusM: number, steps = 72): LonLat[] {
   const R = 6371008.8;
   const d = radiusM / R;
   const latR = (lat * Math.PI) / 180;
   const lonR = (lon * Math.PI) / 180;
-  const ring = [];
+  const ring: LonLat[] = [];
   for (let i = 0; i <= steps; i++) {
     const b = (i / steps) * 2 * Math.PI;
     const lat2 = Math.asin(
@@ -152,7 +153,14 @@ function circleRing(lat, lon, radiusM, steps = 72) {
   return ring;
 }
 
-function clampPadding(pad) {
+interface Padding {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function clampPadding(pad: Padding): Padding {
   const w = window.innerWidth;
   const h = window.innerHeight;
   let { left, right, top, bottom } = pad;
@@ -176,20 +184,61 @@ function clampPadding(pad) {
   };
 }
 
-/**
- * @param {HTMLElement} container
- * @param {{
- *   onLineClick?: (lineKey: string) => void,
- *   onStopClick?: (stopKey: string) => void,
- *   onBlankClick?: () => void,
- *   onPick?: (p: {lat: number, lon: number}) => void,
- *   onHover?: (hit: null | {type: 'line'|'stop', key: string, point: {x: number, y: number}}) => void,
- *   onBasemapChange?: (visible: boolean) => void,
- * }} handlers
- */
-export function createMapView(container, handlers = {}) {
+export interface MapHit {
+  type: 'line' | 'stop';
+  key: string;
+}
+
+export interface HoverHit extends MapHit {
+  point: { x: number; y: number };
+}
+
+export interface MapViewHandlers {
+  onLineClick?: (lineKey: string) => void;
+  onStopClick?: (stopKey: string) => void;
+  onBlankClick?: () => void;
+  onPick?: (p: { lat: number; lon: number }) => void;
+  onHover?: (hit: HoverHit | null) => void;
+  onBasemapChange?: (visible: boolean) => void;
+}
+
+export interface MapViewAPI {
+  getMap(): any;
+  isPicking(): boolean;
+  getBakedZoom(): number;
+  setBasemapVisible(visible: boolean): void;
+  isBasemapVisible(): boolean;
+  setTheme(theme: string): void;
+  getTheme(): 'day' | 'night';
+  getModels(): Model[];
+  getLine(key: string): Line | undefined;
+  setScene(scene: Scene, opts?: { animate?: boolean; keepZoom?: boolean }): void;
+  setModels(models: Array<Model | null | undefined>): void;
+  clearModels(): void;
+  setCandidates(keys?: Iterable<string> | null): void;
+  setSelection(sel?: { lineKeys?: Iterable<string>; stopKeys?: Iterable<string> } | null): void;
+  setRadius(radius: number): void;
+  setPickMode(on: boolean): void;
+  fit(scene: Scene, animate?: boolean, opts?: { keepZoom?: boolean }): void;
+  fitPoints(points: Array<{ lat: number; lon: number }>, opts?: { maxZoom?: number }): void;
+}
+
+export function createMapView(container: HTMLElement, handlers: MapViewHandlers = {}): MapViewAPI {
   const initialTheme = document.documentElement?.dataset?.theme === 'day' ? 'day' : 'night';
-  const state = {
+  const state: {
+    scene: Scene | null;
+    model: Model | null;
+    models: Model[];
+    byKey: Map<string, Line>;
+    selection: { lineKeys: Set<string>; stopKeys: Set<string> };
+    candidates: Set<string>;
+    pickMode: boolean;
+    entries: Array<{ key: string; srcId: string; casId: string; lnId: string }>;
+    bakedZoom: number;
+    basemapVisible: boolean;
+    baseVis: Map<string, string>;
+    theme: 'day' | 'night';
+  } = {
     scene: null,
     model: null, // 最近一次查询的模型（面板列表用）
     models: [], // 当前显示的模型列表（由调用方根据初始点 + 选择栈推导，整体设置）
@@ -232,10 +281,13 @@ export function createMapView(container, handlers = {}) {
    * 屏幕上只剩公交线网、半径圆和站点，像一张地铁线路图；
    * 隐藏期间底图瓦片也不再请求，恢复显示时会重新拉取。
    */
-  function applyBasemapVisibility() {
+  function applyBasemapVisibility(): void {
     if (!styleReady) return;
     const visible = state.basemapVisible;
-    const layers = map.getStyle?.()?.layers || [];
+    const layers = (map.getStyle?.()?.layers || []) as Array<{
+      id: string;
+      layout?: { visibility?: string };
+    }>;
     for (const layer of layers) {
       const id = layer.id;
       if (isOwnLayer(id)) continue;
@@ -258,7 +310,7 @@ export function createMapView(container, handlers = {}) {
   basemapBtn.className = 'nb-basemap-btn maplibregl-ctrl';
   basemapBtn.type = 'button';
 
-  function updateBasemapButton() {
+  function updateBasemapButton(): void {
     const visible = state.basemapVisible;
     basemapBtn.innerHTML = visible ? ICON_MAP : ICON_MAP_OFF;
     basemapBtn.title = visible ? '隐藏底图，只看线路' : '显示底图';
@@ -289,7 +341,7 @@ export function createMapView(container, handlers = {}) {
    * 白天底图偏亮，线路描边改成深色（白色描边在浅底上看不出来，并排线路会糊在一起）；
    * 夜间底图偏暗，继续用白色描边，线与线之间才分得开。
    */
-  function themePaint() {
+  function themePaint(): { casing: string; selCasing: string; centerRing: string } {
     const day = state.theme === 'day';
     return {
       casing: day ? '#16243d' : '#ffffff',
@@ -299,9 +351,9 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 主题切换后把配色重新刷到已有图层上 */
-  function applyThemePaint() {
+  function applyThemePaint(): void {
     const p = themePaint();
-    const set = (id, prop, value) => {
+    const set = (id: string, prop: string, value: unknown) => {
       if (map.getLayer?.(id)) map.setPaintProperty(id, prop, value);
     };
     set('sel-casing', 'line-color', p.selCasing);
@@ -310,7 +362,7 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 换底图样式（保留当前视角与数据） */
-  function switchBasemapStyle() {
+  function switchBasemapStyle(): void {
     const url = STYLE_URLS[state.theme];
     if (!url) return;
     styleReady = false;
@@ -329,8 +381,8 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 切换昼夜主题：底图、描边、线路配色一起换 */
-  function setTheme(theme) {
-    const t = theme === 'day' ? 'day' : 'night';
+  function setTheme(theme: string): void {
+    const t: 'day' | 'night' = theme === 'day' ? 'day' : 'night';
     if (state.theme === t) return;
     state.theme = t;
     applyThemePaint();
@@ -338,15 +390,15 @@ export function createMapView(container, handlers = {}) {
     switchBasemapStyle();
   }
 
-  // 主题控制器（theme.js）派发的全局事件
+  // 主题控制器（theme.ts）派发的全局事件
   document.addEventListener('themechange', (e) => {
-    const resolved = e?.detail?.resolved;
+    const resolved = (e as CustomEvent<{ resolved?: string }>).detail?.resolved;
     if (resolved) setTheme(resolved);
   });
 
   /* ---------------- 底图兜底 ---------------- */
 
-  function tryFallback() {
+  function tryFallback(): void {
     const list = RASTER_FALLBACKS.filter((f) => f.themes.includes(state.theme));
     if (fallbackIndex >= list.length) return;
     const fb = list[fallbackIndex++];
@@ -382,7 +434,7 @@ export function createMapView(container, handlers = {}) {
 
   // 集束几何里的并排间距 / 集束区 / 绕行半径都按“屏幕像素 → 米”换算；视角停稳后缩放偏差超过 0.2 级就重烘焙
   //（zoomend 与 moveend 都监听：缩放的停在一般由 zoomend 通知，惯性/动画被打断时 moveend 兜底）
-  function maybeRebake() {
+  function maybeRebake(): void {
     if (!state.models.length) return;
     const z = map.getZoom();
     if (Number.isFinite(state.bakedZoom) && Math.abs(z - state.bakedZoom) < 0.2) return;
@@ -393,7 +445,7 @@ export function createMapView(container, handlers = {}) {
   map.on('zoomend', maybeRebake);
   map.on('moveend', maybeRebake);
 
-  map.on('error', (e) => {
+  map.on('error', (e: any) => {
     const msg = String(e?.error?.message || '');
     // 样式/表达式错误会被 MapLibre 静默忽略（图层根本没建），这里留个日志便于排查
     if (/style|layer|paint|expression|source/i.test(msg)) console.warn('[map] style 错误：', msg);
@@ -412,9 +464,9 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 固定图层（半径 / 选中线 / 站点 / 中心点） ---------------- */
 
-  function ensureOverlay() {
+  function ensureOverlay(): void {
     if (typeof map.getSource !== 'function') return;
-    const addSource = (id, def) => {
+    const addSource = (id: string, def: unknown) => {
       if (!map.getSource(id)) map.addSource(id, def);
     };
     addSource('area', { type: 'geojson', data: emptyFC() });
@@ -424,8 +476,8 @@ export function createMapView(container, handlers = {}) {
     addSource('stop-ring', { type: 'geojson', data: emptyFC() });
     addSource('center', { type: 'geojson', data: emptyFC() });
 
-    const addLayer = (def) => {
-      if (!map.getLayer(def.id)) map.addLayer(def);
+    const addLayer = (def: unknown) => {
+      if (!map.getLayer((def as { id: string }).id)) map.addLayer(def);
     };
 
     addLayer({
@@ -531,10 +583,11 @@ export function createMapView(container, handlers = {}) {
   /* ---------------- 每条线路一个源 + 图层 ---------------- */
 
   /** 线路最终画出来的几何：集束后的 renderSegments；还没烘焙时退回原始 segments */
-  const lineRenderSegments = (line) => (Array.isArray(line.renderSegments) ? line.renderSegments : line.segments);
+  const lineRenderSegments = (line: Line): LonLat[][] =>
+    Array.isArray(line.renderSegments) ? line.renderSegments : line.segments;
 
-  function lineFeatures(line) {
-    // 浅色底图上同一套配色要压暗一点才看得清（colors.js 里按主题微调）
+  function lineFeatures(line: Line): unknown[] {
+    // 浅色底图上同一套配色要压暗一点才看得清（colors.ts 里按主题微调）
     const color = adaptColorForTheme(line.color, state.theme);
     return lineRenderSegments(line).map((seg) => ({
       type: 'Feature',
@@ -543,7 +596,7 @@ export function createMapView(container, handlers = {}) {
     }));
   }
 
-  function removeBundleLayers() {
+  function removeBundleLayers(): void {
     for (const e of state.entries) {
       if (map.getLayer(e.lnId)) map.removeLayer(e.lnId);
       if (map.getLayer(e.casId)) map.removeLayer(e.casId);
@@ -552,7 +605,7 @@ export function createMapView(container, handlers = {}) {
     state.entries = [];
   }
 
-  function syncBundleLayers() {
+  function syncBundleLayers(): void {
     removeBundleLayers();
     if (!state.models.length || !map.getLayer?.('sel-casing')) return;
     const allLines = state.models.flatMap((m) => m.lines);
@@ -598,7 +651,7 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 缩放重烘焙后只替换各线路源的数据（不重建图层） */
-  function refreshBundleData() {
+  function refreshBundleData(): void {
     for (const e of state.entries) {
       const line = state.byKey.get(e.key);
       const src = map.getSource(e.srcId);
@@ -609,7 +662,14 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 数据 → GeoJSON ---------------- */
 
-  function stopFeature(stop) {
+  interface StopLike {
+    key: string;
+    lon: number;
+    lat: number;
+    inRadius?: boolean;
+  }
+
+  function stopFeature(stop: StopLike) {
     return {
       type: 'Feature',
       properties: { stopKey: stop.key },
@@ -618,7 +678,7 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 沿途站点（含半径外）：outside=1 表示在当前范围之外，画得更小更淡 */
-  function alongStopFeature(st) {
+  function alongStopFeature(st: StopLike) {
     return {
       type: 'Feature',
       properties: { stopKey: st.key, outside: st.inRadius ? 0 : 1 },
@@ -626,7 +686,7 @@ export function createMapView(container, handlers = {}) {
     };
   }
 
-  function pushScene() {
+  function pushScene(): void {
     const src = map.getSource?.('area');
     if (!src) return;
     const sc = state.scene;
@@ -653,11 +713,11 @@ export function createMapView(container, handlers = {}) {
     });
   }
 
-  function pushStops() {
+  function pushStops(): void {
     const src = map.getSource?.('stops');
     if (!src) return;
-    const feats = [];
-    const seen = new Set();
+    const feats: unknown[] = [];
+    const seen = new Set<string>();
     for (const m of state.models) {
       for (const s of m.stops) {
         if (seen.has(s.key)) continue;
@@ -668,13 +728,13 @@ export function createMapView(container, handlers = {}) {
     src.setData({ type: 'FeatureCollection', features: feats });
   }
 
-  function clearSelectionSources() {
+  function clearSelectionSources(): void {
     map.getSource?.('route-sel')?.setData(emptyFC());
     map.getSource?.('line-stops')?.setData(emptyFC());
     map.getSource?.('stop-ring')?.setData(emptyFC());
   }
 
-  function applyEmphasis() {
+  function applyEmphasis(): void {
     if (!map.getLayer?.('sel-casing')) return;
     // 其它线路保持原样：不再压暗，选中的线路由 sel-line 图层加粗叠加在上面
     for (const e of state.entries) {
@@ -685,7 +745,7 @@ export function createMapView(container, handlers = {}) {
     }
 
     // 选中线路上的站保持醒目，其余略微弱化（不隐藏）
-    const keep = new Set();
+    const keep = new Set<string>();
     for (const key of state.selection.lineKeys) {
       const line = state.byKey.get(key);
       if (!line) continue;
@@ -698,7 +758,7 @@ export function createMapView(container, handlers = {}) {
     if (map.getLayer('stops-circle')) map.setPaintProperty('stops-circle', 'circle-opacity', expr);
   }
 
-  function applySelection() {
+  function applySelection(): void {
     if (!map.getSource?.('route-sel')) return;
     const lineKeys = [...state.selection.lineKeys];
     const stopKeys = [...state.selection.stopKeys];
@@ -709,7 +769,7 @@ export function createMapView(container, handlers = {}) {
       return;
     }
     // 选中的线路可能来自不同区域（当前显示多片区域），统一从合并索引里取
-    const selLines = lineKeys.map((k) => state.byKey.get(k)).filter(Boolean);
+    const selLines = lineKeys.map((k) => state.byKey.get(k)).filter((l): l is Line => Boolean(l));
 
     // 选中的线路叠加画在一起（各走各的颜色）
     map.getSource('route-sel').setData({
@@ -719,8 +779,8 @@ export function createMapView(container, handlers = {}) {
 
     // 选中线路上的停靠点：半径内的 + 沿途的（范围外的画得更小更淡）
     // 只画落在已绘制轨迹上的：驶入侧那一段本来就不画，画出来会变成脱离线路的孤点
-    const stopKeySet = new Set();
-    const alongStops = [];
+    const stopKeySet = new Set<string>();
+    const alongStops: AlongStop[] = [];
     for (const l of selLines) {
       for (const k of l.stopKeys) stopKeySet.add(k);
       for (const d of l.dirs) {
@@ -731,8 +791,8 @@ export function createMapView(container, handlers = {}) {
         }
       }
     }
-    const inRadiusStops = [];
-    const seenStops = new Set();
+    const inRadiusStops: Stop[] = [];
+    const seenStops = new Set<string>();
     for (const m of state.models) {
       for (const st of m.stops) {
         if (!stopKeySet.has(st.key) || seenStops.has(st.key)) continue;
@@ -746,7 +806,9 @@ export function createMapView(container, handlers = {}) {
     });
 
     // 选中的站点画高亮圈（可能有多级）
-    const ringStops = stopKeys.map((k) => findStop(k)).filter(Boolean);
+    const ringStops = stopKeys
+      .map((k) => findStop(k))
+      .filter((s): s is Stop | AlongStop => s !== null);
     map.getSource('stop-ring').setData({
       type: 'FeatureCollection',
       features: ringStops.map((st) => stopFeature(st)),
@@ -754,8 +816,8 @@ export function createMapView(container, handlers = {}) {
     applyEmphasis();
   }
 
-  /** 在所有区域里找站点：先查范围内���，再查沿途站点（含半径外） */
-  function findStop(key) {
+  /** 在所有区域里找站点：先查范围内，再查沿途站点（含半径外） */
+  function findStop(key: string): Stop | AlongStop | null {
     for (const model of state.models) {
       const inRadius = model.stops.find((s) => s.key === key);
       if (inRadius) return inRadius;
@@ -774,7 +836,7 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 命中检测（考虑微偏移，按屏幕像素距离找最近） ---------------- */
 
-  function nearestStopHit(point) {
+  function nearestStopHit(point: { x: number; y: number }): string | null {
     const layers = ['line-stops', 'stop-ring', 'stops-circle'].filter((id) => map.getLayer(id));
     if (!layers.length) return null;
     const pad = 6;
@@ -784,7 +846,7 @@ export function createMapView(container, handlers = {}) {
         [point.x + pad, point.y + pad],
       ],
       { layers },
-    );
+    ) as Array<{ properties?: { stopKey?: string } }>;
     for (const f of feats) {
       const k = f.properties?.stopKey;
       if (k) return k;
@@ -792,8 +854,8 @@ export function createMapView(container, handlers = {}) {
     return null;
   }
 
-  const bboxCache = new WeakMap();
-  function lineBoxes(segs) {
+  const bboxCache = new WeakMap<object, number[][]>();
+  function lineBoxes(segs: LonLat[][]): number[][] {
     let boxes = bboxCache.get(segs);
     if (!boxes) {
       boxes = segs.map((seg) => {
@@ -814,14 +876,14 @@ export function createMapView(container, handlers = {}) {
     return boxes;
   }
 
-  function distToEntry(point, entry) {
+  function distToEntry(point: { x: number; y: number }, entry: { key: string }): number {
     const line = state.byKey.get(entry.key);
     if (!line) return Infinity;
     const segs = lineRenderSegments(line);
     const px = point.x;
     const py = point.y;
     // 粗筛：把光标反投影回经纬度，只对附近容差内的路段做逐点投影（集束/偏移已烘焙进几何）
-    const ll = map.unproject([px, py]);
+    const ll = map.unproject([px, py]) as { lng: number; lat: number };
     const tolDeg = ((24 / (512 * 2 ** map.getZoom())) * 360) * 2;
     const boxes = lineBoxes(segs);
     let best = Infinity;
@@ -840,7 +902,7 @@ export function createMapView(container, handlers = {}) {
       let prevY = 0;
       let hasPrev = false;
       for (let i = 0; i < seg.length; i++) {
-        const p = map.project(seg[i]);
+        const p = map.project(seg[i]) as { x: number; y: number };
         const x = p.x;
         const y = p.y;
         if (hasPrev) {
@@ -860,11 +922,9 @@ export function createMapView(container, handlers = {}) {
     return best;
   }
 
-  function nearestLineHit(point) {
+  function nearestLineHit(point: { x: number; y: number }): string | null {
     if (!state.entries.length) return null;
-    const layers = ['sel-line', ...state.entries.map((e) => e.lnId)].filter((id) =>
-      map.getLayer(id),
-    );
+    const layers = ['sel-line', ...state.entries.map((e) => e.lnId)].filter((id) => map.getLayer(id));
     if (!layers.length) return null;
     const r = 9;
     const feats = map.queryRenderedFeatures(
@@ -873,14 +933,14 @@ export function createMapView(container, handlers = {}) {
         [point.x + r, point.y + r],
       ],
       { layers },
-    );
+    ) as Array<{ properties?: { lineKey?: string } }>;
     if (!feats.length) return null;
-    const keys = new Set();
+    const keys = new Set<string>();
     for (const f of feats) {
       const k = f.properties?.lineKey;
       if (k) keys.add(k);
     }
-    let bestKey = null;
+    let bestKey: string | null = null;
     let bestD = Infinity;
     for (const e of state.entries) {
       if (!keys.has(e.key)) continue;
@@ -893,7 +953,7 @@ export function createMapView(container, handlers = {}) {
     return bestD <= 7 ? bestKey : null;
   }
 
-  function hitAt(point) {
+  function hitAt(point: { x: number; y: number }): MapHit | null {
     const stopKey = nearestStopHit(point);
     if (stopKey) return { type: 'stop', key: stopKey };
     const lineKey = nearestLineHit(point);
@@ -906,7 +966,7 @@ export function createMapView(container, handlers = {}) {
   let lastHoverId = '';
   let hovering = false;
 
-  function emitHover(point) {
+  function emitHover(point: { x: number; y: number }): void {
     if (state.pickMode) return;
     const hit = hitAt(point);
     const id = hit ? `${hit.type}:${hit.key}` : '';
@@ -925,7 +985,7 @@ export function createMapView(container, handlers = {}) {
     handlers.onHover?.({ ...hit, point: { x: point.x, y: point.y } });
   }
 
-  function clearHover() {
+  function clearHover(): void {
     if (!hovering) return;
     hovering = false;
     lastHoverId = '';
@@ -933,7 +993,7 @@ export function createMapView(container, handlers = {}) {
     handlers.onHover?.(null);
   }
 
-  map.on('mousemove', (e) => {
+  map.on('mousemove', (e: any) => {
     if (state.pickMode) return;
     if (e.originalEvent?.buttons) {
       clearHover();
@@ -944,7 +1004,7 @@ export function createMapView(container, handlers = {}) {
   map.on('mouseout', () => clearHover());
   map.getCanvas().addEventListener('mouseleave', clearHover);
 
-  map.on('click', (e) => {
+  map.on('click', (e: any) => {
     if (state.pickMode) {
       handlers.onPick?.({ lat: e.lngLat.lat, lon: e.lngLat.lng });
       return;
@@ -957,7 +1017,7 @@ export function createMapView(container, handlers = {}) {
 
   /* ---------------- 视角 ---------------- */
 
-  function uiPadding() {
+  function uiPadding(): Padding {
     const wide = window.innerWidth > 860;
     const rect = document.getElementById('panel')?.getBoundingClientRect();
     if (wide && rect && rect.width > 0) {
@@ -967,7 +1027,7 @@ export function createMapView(container, handlers = {}) {
     return clampPadding({ left: 28, right: 28, top: 40, bottom });
   }
 
-  function fit(scene, animate = true, { keepZoom = false } = {}) {
+  function fit(scene: Scene, animate = true, { keepZoom = false }: { keepZoom?: boolean } = {}): void {
     if (!scene) return;
     const { lat, lon, radius } = scene;
     if (keepZoom) {
@@ -997,7 +1057,10 @@ export function createMapView(container, handlers = {}) {
   }
 
   /** 缩放到给定的一批点（用于「在地图上查看全程站点」） */
-  function fitPoints(points, { maxZoom = 16.5 } = {}) {
+  function fitPoints(
+    points: Array<{ lon: number; lat: number }>,
+    { maxZoom = 16.5 }: { maxZoom?: number } = {},
+  ): void {
     const pts = (points || []).filter((p) => Number.isFinite(p.lon) && Number.isFinite(p.lat));
     if (pts.length < 2) return;
     const b = new maplibregl.LngLatBounds();
@@ -1013,14 +1076,14 @@ export function createMapView(container, handlers = {}) {
   /* ---------------- 对外 API ---------------- */
 
   /** 显示/隐藏底图 */
-  function setBasemapVisible(visible) {
+  function setBasemapVisible(visible: boolean): void {
     state.basemapVisible = !!visible;
     applyBasemapVisibility();
     updateBasemapButton();
     handlers.onBasemapChange?.(state.basemapVisible);
   }
 
-  const api = {
+  const api: MapViewAPI = {
     getMap: () => map,
     isPicking: () => state.pickMode,
     getBakedZoom: () => state.bakedZoom,
@@ -1029,10 +1092,10 @@ export function createMapView(container, handlers = {}) {
     setTheme,
     getTheme: () => state.theme,
     getModels: () => state.models,
-    getLine: (key) => state.byKey.get(key),
+    getLine: (key: string) => state.byKey.get(key),
 
     /** 切换查询中心/半径：更新圆与中心点并飞到新范围（显示哪些区域由 setModels 决定） */
-    setScene(scene, { animate = true, keepZoom = false } = {}) {
+    setScene(scene: Scene, { animate = true, keepZoom = false } = {}) {
       state.scene = { ...scene };
       if (styleReady) pushScene();
       fit(scene, animate, { keepZoom });
@@ -1044,7 +1107,7 @@ export function createMapView(container, handlers = {}) {
      * 地图不保存自己的增删历史：列表变短时对应线路与站点自然从图上消失。
      */
     setModels(models) {
-      const next = (models || []).filter(Boolean);
+      const next = (models || []).filter((m): m is Model => Boolean(m));
       if (next.length === state.models.length && next.every((m, i) => m === state.models[i])) return;
       state.models = next;
       state.model = next[next.length - 1] || null;

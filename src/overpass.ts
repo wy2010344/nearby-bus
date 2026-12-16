@@ -12,8 +12,36 @@
  * 这样选中线路后能列出沿途所有站（哪怕站点在半径之外），点某个站还能跳过去按半径重搜。
  * 这一段是可选的：扩展查询在所有镜像上都失败时，会自动退回基础查询（功能降级但仍可用）。
  */
+import type { BBox } from './cities.ts';
+import type { RawData } from './types.ts';
 
-export const OVERPASS_MIRRORS = [
+export interface OverpassMirror {
+  name: string;
+  url: string;
+  timeoutMs: number;
+}
+
+export interface QueryProgress {
+  mirror: string;
+  attempt: number;
+  round: number;
+}
+
+export interface QueryOptions {
+  signal?: AbortSignal;
+  onProgress?: (p: QueryProgress) => void;
+  retryDelayMs?: number;
+}
+
+export interface OverpassResult {
+  data: RawData;
+  mirror: string;
+  elapsedMs: number;
+  query: string;
+  partialStops?: boolean;
+}
+
+export const OVERPASS_MIRRORS: OverpassMirror[] = [
   { name: 'overpass-api.de', url: 'https://overpass-api.de/api/interpreter', timeoutMs: 95_000 },
   { name: 'maps.mail.ru', url: 'https://maps.mail.ru/osm/tools/overpass/api/interpreter', timeoutMs: 40_000 },
   { name: 'overpass.kumi.systems', url: 'https://overpass.kumi.systems/api/interpreter', timeoutMs: 35_000 },
@@ -21,7 +49,7 @@ export const OVERPASS_MIRRORS = [
 ];
 
 // 全市下载比按点查询大几十倍（例如北京城区约 60 MB），超时放宽，优先用较稳的镜像
-const CITY_MIRRORS = [
+const CITY_MIRRORS: OverpassMirror[] = [
   { ...OVERPASS_MIRRORS[1], timeoutMs: 260_000 },
   { ...OVERPASS_MIRRORS[0], timeoutMs: 260_000 },
   { ...OVERPASS_MIRRORS[2], timeoutMs: 180_000 },
@@ -29,11 +57,16 @@ const CITY_MIRRORS = [
 ];
 
 export class OverpassError extends Error {
-  constructor(message, attempts) {
+  attempts: string[];
+  constructor(message: string, attempts: string[]) {
     super(message);
     this.name = 'OverpassError';
     this.attempts = attempts;
   }
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -48,7 +81,17 @@ way(r.routes)["public_transport"~"^platform(_entry_only|_exit_only)?$"]->.ms3;
 (.ms1; .ms2; .ms3;)->.memberStops;
 .memberStops out body center;`;
 
-export function buildQuery({ lat, lon, radius, withMemberStops = true }) {
+export function buildQuery({
+  lat,
+  lon,
+  radius,
+  withMemberStops = true,
+}: {
+  lat: number;
+  lon: number;
+  radius: number;
+  withMemberStops?: boolean;
+}): string {
   const around = `around:${Math.round(radius)},${lat.toFixed(6)},${lon.toFixed(6)}`;
   return `[out:json][timeout:90];
 (
@@ -66,22 +109,26 @@ ${withMemberStops ? MEMBER_STOPS_Q : ''}
 `;
 }
 
-function sleep(ms, signal) {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'));
-    const t = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
     const onAbort = () => {
       clearTimeout(t);
       reject(new DOMException('Aborted', 'AbortError'));
     };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
-async function requestOnce(mirror, query, outerSignal) {
+async function requestOnce(
+  mirror: OverpassMirror,
+  query: string,
+  outerSignal?: AbortSignal,
+): Promise<RawData> {
   const ctrl = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -102,18 +149,22 @@ async function requestOnce(mirror, query, outerSignal) {
     });
     const text = await res.text();
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    let json;
+    let json: unknown;
     try {
       json = JSON.parse(text);
     } catch {
       throw new Error('返回内容不是 JSON');
     }
-    if (!json || !Array.isArray(json.elements)) throw new Error('响应缺少 elements');
+    const data = json as RawData | null;
+    if (!data || !Array.isArray(data.elements)) throw new Error('响应缺少 elements');
     // Overpass 超时/限流时也会带上已查到的部分结果，不能把残缺数据当成成功缓存
-    if (json.remark && (/error|timed?\s*out|timeout|too many requests/i.test(json.remark) || json.elements.length === 0)) {
-      throw new Error(String(json.remark).slice(0, 160));
+    if (
+      data.remark &&
+      (/error|timed?\s*out|timeout|too many requests/i.test(data.remark) || data.elements.length === 0)
+    ) {
+      throw new Error(String(data.remark).slice(0, 160));
     }
-    return json;
+    return data;
   } catch (err) {
     if (outerSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (timedOut) throw new Error(`等待超过 ${Math.round(mirror.timeoutMs / 1000)} 秒`);
@@ -126,17 +177,14 @@ async function requestOnce(mirror, query, outerSignal) {
 
 /**
  * 依次尝试各镜像，最多两轮。
- * @param {object} o
- * @param {number} o.lat
- * @param {number} o.lon
- * @param {number} o.radius
- * @param {AbortSignal} [o.signal]
- * @param {(p: {mirror: string, attempt: number, round: number}) => void} [o.onProgress]
- * @returns {Promise<{data: any, mirror: string, elapsedMs: number, query: string}>}
  */
-async function requestWithMirrors(query, mirrors, { signal, onProgress, retryDelayMs = 3000 }) {
+async function requestWithMirrors(
+  query: string,
+  mirrors: OverpassMirror[],
+  { signal, onProgress, retryDelayMs = 3000 }: QueryOptions,
+): Promise<OverpassResult> {
   const startedAll = performance.now();
-  const errors = [];
+  const errors: string[] = [];
   let attempt = 0;
   for (let round = 1; round <= 2; round++) {
     for (const mirror of mirrors) {
@@ -147,8 +195,10 @@ async function requestWithMirrors(query, mirrors, { signal, onProgress, retryDel
         const data = await requestOnce(mirror, query, signal);
         return { data, mirror: mirror.name, elapsedMs: Math.round(performance.now() - startedAll), query };
       } catch (err) {
-        if (signal?.aborted || err?.name === 'AbortError') throw new DOMException('Aborted', 'AbortError');
-        errors.push(`${mirror.name}: ${err?.message || err}`);
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        errors.push(`${mirror.name}: ${errMessage(err)}`);
       }
     }
     if (round === 1) await sleep(retryDelayMs, signal);
@@ -163,20 +213,37 @@ async function requestWithMirrors(query, mirrors, { signal, onProgress, retryDel
  * 先试扩展查询（带全程站点），所有镜像都失败就退回基础查询。
  * 这样即使扩展语法在某个镜像上不被接受，应用依然能正常出图（只是没有全程站点）。
  */
-async function queryWithFallback(buildFull, buildBasic, mirrors, opts) {
+async function queryWithFallback(
+  buildFull: () => string,
+  buildBasic: () => string,
+  mirrors: OverpassMirror[],
+  opts: QueryOptions,
+): Promise<OverpassResult> {
   try {
     return await requestWithMirrors(buildFull(), mirrors, opts);
   } catch (err) {
-    if (opts?.signal?.aborted || err?.name === 'AbortError') throw err;
-    console.warn('[overpass] 扩展查询失败，退回基础查询：', err?.message || err);
+    if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+    console.warn('[overpass] 扩展查询失败，退回基础查询：', errMessage(err));
     const res = await requestWithMirrors(buildBasic(), mirrors, opts);
     res.partialStops = true; // 标记：这份数据没有全程站点
     return res;
   }
 }
 
-export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
-  const opts = { signal, onProgress };
+export async function queryOverpass({
+  lat,
+  lon,
+  radius,
+  signal,
+  onProgress,
+}: {
+  lat: number;
+  lon: number;
+  radius: number;
+  signal?: AbortSignal;
+  onProgress?: (p: QueryProgress) => void;
+}): Promise<OverpassResult> {
+  const opts: QueryOptions = { signal, onProgress };
   return queryWithFallback(
     () => buildQuery({ lat, lon, radius }),
     () => buildQuery({ lat, lon, radius, withMemberStops: false }),
@@ -186,7 +253,13 @@ export async function queryOverpass({ lat, lon, radius, signal, onProgress }) {
 }
 
 /** 一次拉下整个城市城区的公交站 + 线路关系（几何完整），供本地长期复用 */
-export function buildCityQuery({ bbox, withMemberStops = true }) {
+export function buildCityQuery({
+  bbox,
+  withMemberStops = true,
+}: {
+  bbox: BBox;
+  withMemberStops?: boolean;
+}): string {
   const [s, w, n, e] = bbox;
   const area = `${s},${w},${n},${e}`;
   return `[out:json][timeout:240];
@@ -205,8 +278,16 @@ ${withMemberStops ? MEMBER_STOPS_Q : ''}
 `;
 }
 
-export async function queryCityOverpass({ city, signal, onProgress }) {
-  const opts = { signal, onProgress, retryDelayMs: 5000 };
+export async function queryCityOverpass({
+  city,
+  signal,
+  onProgress,
+}: {
+  city: { bbox: BBox };
+  signal?: AbortSignal;
+  onProgress?: (p: QueryProgress) => void;
+}): Promise<OverpassResult> {
+  const opts: QueryOptions = { signal, onProgress, retryDelayMs: 5000 };
   return queryWithFallback(
     () => buildCityQuery({ bbox: city.bbox }),
     () => buildCityQuery({ bbox: city.bbox, withMemberStops: false }),

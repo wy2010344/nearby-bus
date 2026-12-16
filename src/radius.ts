@@ -13,26 +13,26 @@ export const R_DEFAULT = 500;
 export const SLIDER_STEPS = 1000;
 
 /** 夹到合法范围并取整 */
-export function clampRadius(r) {
+export function clampRadius(r: number): number {
   const n = Math.round(Number(r));
   if (!Number.isFinite(n)) return R_DEFAULT;
   return Math.min(R_MAX, Math.max(R_MIN, n));
 }
 
 /** 滑块位置（0–100）→ 米 */
-export function sliderToRadius(pos) {
+export function sliderToRadius(pos: number | string): number {
   const p = Math.min(SLIDER_STEPS, Math.max(0, Number(pos) || 0));
   return clampRadius(R_MIN * (R_MAX / R_MIN) ** (p / SLIDER_STEPS));
 }
 
 /** 米 → 滑块位置（0–100） */
-export function radiusToSlider(radius) {
+export function radiusToSlider(radius: number): number {
   const v = clampRadius(radius);
   return Math.round((SLIDER_STEPS * Math.log(v / R_MIN)) / Math.log(R_MAX / R_MIN));
 }
 
 /** 显示用文本：500 → "500 m"，1500 → "1.5 km" */
-export function formatRadius(radius) {
+export function formatRadius(radius: number): string {
   const v = clampRadius(radius);
   if (v >= 1000) {
     const km = v / 1000;
