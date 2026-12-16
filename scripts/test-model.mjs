@@ -5,7 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { buildModel, buildConflictGraph } from '../src/transit.js';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.js';
 import { buildCityQuery } from '../src/overpass.js';
 import { CITIES, findCity } from '../src/cities.js';
 import { assignColors, makeCandidates } from '../src/colors.js';
@@ -151,6 +151,57 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
   check(near.lines.length === 1 && near.lines[0].stopKeys.join() === 'n9002', '线路只保留半径内站点');
   const wide = buildModel(synthetic, { ...center, radius: 2000 });
   check(wide.stops.length === 2, '放大半径后远处站重新出现');
+}
+
+// 紧凑存储：只留绘制/列表需要的字段，几何压成微度整数扁平数组
+{
+  const packed = compactRaw(raw);
+  const rawSize = JSON.stringify(raw).length;
+  const packedSize = JSON.stringify(packed).length;
+  console.log(
+    `紧凑存储：${(rawSize / 1024).toFixed(0)} KB → ${(packedSize / 1024).toFixed(0)} KB（省 ${(100 - (packedSize / rawSize) * 100).toFixed(0)}%）`,
+  );
+  check(packedSize < rawSize * 0.55, '紧凑化后体积不到原数据的 55%');
+  const m2 = buildModel(packed, center);
+  check(
+    m2.stops.length === model.stops.length &&
+      m2.stops.every((s, i) => {
+        const o = model.stops[i];
+        return s.key === o.key && s.name === o.name && s.dist === o.dist && s.lines.length === o.lines.length;
+      }),
+    '紧凑数据重建出的站点与原始数据完全一致',
+  );
+  check(
+    m2.lines.length === model.lines.length &&
+      m2.lines.every((l, i) => {
+        const o = model.lines[i];
+        return (
+          l.key === o.key &&
+          l.badge === o.badge &&
+          l.title === o.title &&
+          l.stopKeys.join() === o.stopKeys.join() &&
+          l.relIds.join() === o.relIds.join() &&
+          l.dirs.map((d) => d.dir).join('|') === o.dirs.map((d) => d.dir).join('|') &&
+          l.segments.length === o.segments.length &&
+          JSON.stringify(l.segments) === JSON.stringify(o.segments)
+        );
+      }),
+    '紧凑数据重建出的线路 / 几何 / 站序与原始数据完全一致',
+  );
+  check(
+    m2.stats.routeCount === model.stats.routeCount &&
+      m2.stats.segmentCount === model.stats.segmentCount &&
+      m2.stats.pointCount === model.stats.pointCount,
+    '紧凑数据统计一致',
+  );
+  check(JSON.stringify(compactRaw(packed)) === JSON.stringify(packed), '紧凑化是幂等的');
+  const sum = summarizeRaw(packed);
+  check(
+    sum.stopCount === raw.elements.filter((e) => e.type === 'node' || e.type === 'way').length &&
+      sum.routeCount === model.stats.routeCount &&
+      sum.lineCount === model.lines.length,
+    '全城摘要（站点 / 线路 / 路径数）正确',
+  );
 }
 
 // 城市范围与全市查询

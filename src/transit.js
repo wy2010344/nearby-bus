@@ -23,8 +23,91 @@ function cleanText(s) {
   return String(s ?? '').replace(/\s+/g, ' ').trim();
 }
 
+const REL_TAG_KEYS = ['type', 'route', 'ref', 'name', 'from', 'to'];
+const toMicro = (v) => Math.round(v * 1e5);
+
 /**
- * @param {any} raw Overpass JSON（elements: 站点 + route relation）
+ * 把 Overpass 原始 JSON 压成紧凑存储格式（用于 IndexedDB 长期缓存，体积约省 55–60%）：
+ *   - 站点：只留 type/id/lat/lon 和 name
+ *   - 线路关系：只留 type/route/ref/name/from/to 这几个标签
+ *   - 成员：['n', ref] / ['w', ref] / ['w', ref, 扁平整数几何]
+ *     几何按 1e-5 度（约 1 m）取整并压平成 [lon,lat,lon,lat,...]
+ * buildModel 同时兼容原始格式和紧凑格式。
+ */
+export function compactRaw(raw) {
+  const elements = [];
+  for (const el of raw?.elements ?? []) {
+    if (el.type === 'relation') {
+      const src = el.tags || {};
+      const tags = {};
+      for (const k of REL_TAG_KEYS) if (src[k] != null) tags[k] = src[k];
+      const members = [];
+      for (const m of el.members || []) {
+        if (Array.isArray(m)) {
+          if (m[0] === 'w') members.push(m[2] ? ['w', m[1], m[2]] : ['w', m[1]]);
+          else if (m[0] === 'n') members.push(['n', m[1]]);
+          continue;
+        }
+        if (m?.type === 'way') {
+          let geom;
+          const g = m.geometry;
+          if (Array.isArray(g) && g.length > 1) {
+            const flat = [];
+            let prevLon = NaN;
+            let prevLat = NaN;
+            for (const p of g) {
+              if (typeof p?.lat !== 'number' || typeof p?.lon !== 'number') continue;
+              const lon = toMicro(p.lon);
+              const lat = toMicro(p.lat);
+              if (lon === prevLon && lat === prevLat) continue;
+              flat.push(lon, lat);
+              prevLon = lon;
+              prevLat = lat;
+            }
+            if (flat.length >= 4) geom = flat;
+          }
+          members.push(geom ? ['w', m.ref, geom] : ['w', m.ref]);
+        } else if (m?.type === 'node') {
+          members.push(['n', m.ref]);
+        }
+      }
+      elements.push({ type: 'relation', id: el.id, tags, members });
+    } else if (el.type === 'node' || el.type === 'way') {
+      const sLat = el.lat ?? el.center?.lat;
+      const sLon = el.lon ?? el.center?.lon;
+      if (typeof sLat !== 'number' || typeof sLon !== 'number') continue;
+      const stop = { type: el.type, id: el.id, lat: sLat, lon: sLon };
+      if (el.tags?.name) stop.tags = { name: el.tags.name };
+      elements.push(stop);
+    }
+  }
+  return { elements };
+}
+
+/** 整座城市数据下载后的规模摘要（全城站点 / 合并线路 / 路径关系数） */
+export function summarizeRaw(raw) {
+  let stopCount = 0;
+  let routeCount = 0;
+  const keys = new Set();
+  for (const el of raw?.elements ?? []) {
+    if (el.type === 'node' || el.type === 'way') {
+      stopCount++;
+      continue;
+    }
+    if (el.type !== 'relation') continue;
+    const t = el.tags || {};
+    if (t.type !== 'route' || !BUS_ROUTE.test(t.route || '')) continue;
+    routeCount++;
+    const ref = cleanText(t.ref);
+    const fullName = cleanText(t.name);
+    const head = fullName ? cleanText(fullName.split(/[：:]/)[0]) : '';
+    keys.add(ref || head || `r${el.id}`);
+  }
+  return { stopCount, lineCount: keys.size, routeCount };
+}
+
+/**
+ * @param {any} raw Overpass JSON（elements: 站点 + route relation；也支持 compactRaw 的紧凑格式）
  * @param {{lat: number, lon: number, radius: number}} center
  */
 export function buildModel(raw, { lat, lon, radius }) {
@@ -92,26 +175,35 @@ export function buildModel(raw, { lat, lon, radius }) {
     const relSegs = [];
     const orderedStopKeys = [];
     for (const m of el.members || []) {
-      if (m.type === 'way') {
-        line.wayIds.add(m.ref);
-        const stopKey = 'w' + m.ref;
+      const tuple = Array.isArray(m);
+      const mtype = tuple ? m[0] : m.type; // 'w' / 'n' 或 'way' / 'node'
+      const ref = tuple ? m[1] : m.ref;
+      if (mtype === 'way' || mtype === 'w') {
+        line.wayIds.add(ref);
+        const stopKey = 'w' + ref;
         if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
           orderedStopKeys.push(stopKey);
         }
-        const g = m.geometry;
+        const g = tuple ? m[2] : m.geometry;
         if (Array.isArray(g) && g.length > 1) {
           const pts = [];
-          for (const p of g) {
-            if (typeof p?.lat !== 'number' || typeof p?.lon !== 'number') continue;
-            const lo = round5(p.lon);
-            const la = round5(p.lat);
+          const addPoint = (lonRaw, latRaw) => {
+            if (typeof lonRaw !== 'number' || typeof latRaw !== 'number') return;
+            const lo = round5(lonRaw);
+            const la = round5(latRaw);
             const prev = pts[pts.length - 1];
             if (!prev || prev[0] !== lo || prev[1] !== la) pts.push([lo, la]);
+          };
+          if (typeof g[0] === 'number') {
+            // 紧凑格式：扁平微度整数 [lon,lat,lon,lat,...]
+            for (let i = 0; i + 1 < g.length; i += 2) addPoint(g[i] / 1e5, g[i + 1] / 1e5);
+          } else {
+            for (const p of g) addPoint(p?.lon, p?.lat);
           }
           if (pts.length > 1) relSegs.push(pts);
         }
-      } else if (m.type === 'node') {
-        const stopKey = 'n' + m.ref;
+      } else if (mtype === 'node' || mtype === 'n') {
+        const stopKey = 'n' + ref;
         if (stopByKey.get(stopKey)?.inRadius && !orderedStopKeys.includes(stopKey)) {
           orderedStopKeys.push(stopKey);
         }

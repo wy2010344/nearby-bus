@@ -6,7 +6,7 @@
  */
 import { queryOverpass, queryCityOverpass } from './overpass.js';
 import { findCity } from './cities.js';
-import { buildModel, buildConflictGraph } from './transit.js';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.js';
 import { assignColors } from './colors.js';
 import { assignOffsets } from './offsets.js';
 import { cacheGet, cacheSet, cityGet, citySet } from './cache.js';
@@ -363,6 +363,7 @@ function applyCityRecord(city, record, { animate = true } = {}) {
     kind: 'city',
     label: city.label,
     cityId: city.id,
+    summary: record.res.summary ?? null,
     mirror: record.res.mirror,
     elapsedMs: record.res.elapsedMs,
     osmTimestamp: record.res.osmTimestamp,
@@ -400,8 +401,16 @@ async function runCityScene(city, seq, force) {
     if (seq !== querySeq) return;
     endLoading(loading);
     const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
+    // 压缩后再写入本机：全城数据里几何占大头，紧凑格式约省 55–60% 存储
+    const data = compactRaw(res.data);
     const value = {
-      res: { data: res.data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
+      res: {
+        data,
+        summary: summarizeRaw(data),
+        mirror: res.mirror,
+        elapsedMs: res.elapsedMs,
+        osmTimestamp,
+      },
     };
     const stored = await citySet(city.id, value);
     if (seq !== querySeq) return;
@@ -465,10 +474,11 @@ async function runPointScene(seq, force) {
     if (seq !== querySeq) return;
     endLoading(loading);
     const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
+    const data = compactRaw(res.data);
     cacheSet(key, {
-      res: { data: res.data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
+      res: { data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
     });
-    applyRaw(res.data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp });
+    applyRaw(data, { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp });
   } catch (err) {
     if (seq !== querySeq) return;
     endLoading(loading);
@@ -984,7 +994,11 @@ function sourceText() {
   if (s.kind === 'city') {
     const ageMs = s.capturedAt ? Math.max(0, Date.now() - new Date(s.capturedAt).getTime()) : 0;
     const days = Math.floor(ageMs / 86_400_000);
-    return `城市数据 · ${s.label || ''} · 更新于 ${fmtTime(s.capturedAt)}${days >= 7 ? `（${days} 天前，可点刷新更新）` : ''} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
+    const sum = s.summary;
+    const full = sum
+      ? `全城 ${Number(sum.stopCount).toLocaleString('zh-CN')} 站 / ${sum.lineCount} 线 · `
+      : '';
+    return `城市数据 · ${s.label || ''} · ${full}更新于 ${fmtTime(s.capturedAt)}${days >= 7 ? `（${days} 天前，可点刷新更新）` : ''} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
   }
   if (s.kind === 'demo') {
     return `内置示例快照 · ${s.label || ''} · OSM 数据 ${fmtTime(s.osmTimestamp)} · 采集 ${fmtTime(s.capturedAt)}`;
