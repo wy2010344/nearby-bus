@@ -897,11 +897,52 @@ function afterSelect() {
   else if (top?.kind === 'stop') scrollRowIntoView(`[data-stop="${sel(top.key)}"]`);
 }
 
+/* ---------------- 层级规则 ----------------
+ *
+ * 选择栈：线路 → 这条线的站 → 经过该站的线路 → 这条线的站 → ……
+ * 每层放一个条目。选新条目时：
+ *   1. 放进「能装下它的最深那一层」——也就是某个已有条目的下一层候选正好是它；
+ *   2. 替换那一层，并把它更深的层清掉（换一级就清更深）；
+ *   3. 如果哪一层都不匹配，就替换同类型的最深一层（同样清掉更深的）。
+ * 所以：在同一条线路上换另一个站、或换另一条线路上的站，第二级都会被替换掉，而不是叠着。
+ */
+
+/** 某个条目所在「下一层」的候选集合 */
+function nextCandidates(item) {
+  if (item.kind === 'line') {
+    const line = mapView.getLine(item.key) || state.lineByKey.get(item.key);
+    const keys = new Set();
+    for (const k of line?.stopKeys || []) keys.add(k);
+    for (const d of line?.dirs || []) {
+      for (const st of d.allStops || []) keys.add(st.key);
+    }
+    return { kind: 'stop', keys };
+  }
+  const stop = state.stopByKey.get(item.key) || state.alongStopByKey.get(item.key);
+  const keys = new Set(stop?.lines || []);
+  if (stop?.lineKey) keys.add(stop.lineKey);
+  return { kind: 'line', keys };
+}
+
+/** 新选择落在哪一层：返回替换后的栈 */
+function placeSelection(kind, key) {
+  const stack = state.selStack;
+  // 从深往浅找：某一层的「下一层候选」正好包含它 → 就放在那一层
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const cand = nextCandidates(stack[i]);
+    if (cand.kind === kind && cand.keys.has(key)) {
+      return [...stack.slice(0, i + 1), { kind, key }];
+    }
+  }
+  // 都不匹配：替换同类型的最深一层（更深的清掉）
+  const idx = lastIndexOfKind(stack, kind);
+  if (idx < 0) return [...stack, { kind, key }];
+  return [...stack.slice(0, idx), { kind, key }];
+}
+
 /**
- * 选中一条线路：
- *   - 已经在栈里 → 相当于切回那一层，它更深的选择清掉
- *   - 顶层是站点、且这条线经过该站 → 叠加到下一层
- *   - 否则 → 替换最深的「线路」层，更深的清掉
+ * 选中一条线路：已经选过就切回那一层（更深清掉），
+ * 否则按层级规则替换/追加到该在的那一层。
  */
 function selectLine(key) {
   if (!state.model || state.loading) return;
@@ -915,27 +956,14 @@ function selectLine(key) {
     return;
   }
 
-  const top = selTop();
-  if (top?.kind === 'stop') {
-    const stop = state.stopByKey.get(top.key) || state.alongStopByKey.get(top.key);
-    if (stop?.lines?.includes(key)) {
-      state.selStack = [...stack, { kind: 'line', key }];
-      afterSelect();
-      return;
-    }
-  }
-
-  const idx = lastIndexOfKind(stack, 'line');
-  state.selStack = idx < 0 ? [{ kind: 'line', key }] : [...stack.slice(0, idx), { kind: 'line', key }];
+  state.selStack = placeSelection('line', key);
   state.tab = 'lines';
   afterSelect();
 }
 
 /**
- * 选中一个站点：
- *   - 已经在栈里 → 切回那一层，更深的清掉
- *   - 顶层是线路、且这个站在该线上 → 叠加到下一层
- *   - 否则 → 替换最深的「站点」层，更深的清掉
+ * 选中一个站点：已经选过就切回那一层（更深清掉），
+ * 否则按层级规则替换/追加到该在的那一层。
  */
 function selectStop(key) {
   if (!state.model || state.loading) return;
@@ -949,22 +977,7 @@ function selectStop(key) {
     return;
   }
 
-  const top = selTop();
-  if (top?.kind === 'line') {
-    const line = state.lineByKey.get(top.key);
-    const onLine =
-      line?.stopKeySet?.has(key) ||
-      (line?.dirs || []).some((d) => (d.allStops || []).some((s) => s.key === key));
-    if (onLine) {
-      state.selStack = [...stack, { kind: 'stop', key }];
-      state.tab = 'stops';
-      afterSelect();
-      return;
-    }
-  }
-
-  const idx = lastIndexOfKind(stack, 'stop');
-  state.selStack = idx < 0 ? [{ kind: 'stop', key }] : [...stack.slice(0, idx), { kind: 'stop', key }];
+  state.selStack = placeSelection('stop', key);
   state.tab = 'stops';
   afterSelect();
 }
