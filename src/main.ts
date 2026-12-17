@@ -5,6 +5,7 @@
  * 数据：Overpass API（公共镜像，带本地 IndexedDB 缓存）+ 内置示例快照（data/demo-data.js，离线可用）
  */
 import { queryOverpass, queryCityOverpass } from './overpass.ts';
+import { amapCovers, hasAmapKey, queryAmapRaw } from './amap.ts';
 import { findCity } from './cities.ts';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.ts';
 import { placeSelection, deriveAnchors, areaKey } from './selection.ts';
@@ -156,6 +157,7 @@ const els = {
   rngRadius: byId<HTMLInputElement>('rng-radius'),
   coord: byId<HTMLElement>('coord-line'),
   footSource: byId<HTMLElement>('foot-source'),
+  footAttr: byId<HTMLElement>('foot-attr'),
   selChain: byId<HTMLElement>('sel-chain'),
   btnLocate: byId<HTMLButtonElement>('btn-locate'),
   btnPick: byId<HTMLButtonElement>('btn-pick'),
@@ -171,7 +173,7 @@ const els = {
 
 /* ---------------- 类型 ---------------- */
 
-type SourceKind = 'demo' | 'live' | 'cache' | 'city';
+type SourceKind = 'demo' | 'live' | 'cache' | 'city' | 'amap';
 
 interface SourceInfo {
   kind: SourceKind;
@@ -182,6 +184,10 @@ interface SourceInfo {
   elapsedMs?: number;
   osmTimestamp?: string | null;
   capturedAt?: number;
+  /** 高德城市名（补全全程站点用） */
+  cityName?: string;
+  /** 高德结果来自本机按点缓存 */
+  cached?: boolean;
 }
 
 interface AreaRecord {
@@ -202,6 +208,8 @@ interface LoadingState {
   mirror: string | null;
   attempt: number;
   tickTimer: number;
+  /** 当前正在查询的数据源：OSM（Overpass）或高德回退 */
+  provider: 'osm' | 'amap';
 }
 
 interface AppState {
@@ -749,16 +757,35 @@ async function loadArea(
     const hit = await cacheGet<PointCacheEntry>(cacheKey, CACHE_TTL_MS);
     if (seq !== loadSeq) return;
     if (hit?.res?.data) {
-      seedRecord(center, radius, hit.res.data, {
-        kind: 'cache',
-        mirror: hit.res.mirror,
-        elapsedMs: hit.res.elapsedMs,
-        osmTimestamp: hit.res.osmTimestamp,
-        capturedAt: hit.t,
-      });
-      loadingKey = null;
-      reconcile();
-      return;
+      const cachedAmap = hit.res.source === 'amap';
+      // 旧版本在 OSM 无数据的城市缓存过「空结果」：配置了高德时跳过这份缓存，重新按高德查
+      const cachedEmptyOsm =
+        !cachedAmap &&
+        summarizeRaw(hit.res.data).lineCount === 0 &&
+        hasAmapKey() &&
+        amapCovers(center.lat, center.lon);
+      if (!cachedEmptyOsm) {
+        seedRecord(center, radius, hit.res.data, cachedAmap
+          ? {
+              kind: 'amap',
+              label: hit.res.cityName || '高德地图',
+              cityName: hit.res.cityName,
+              mirror: hit.res.mirror || '高德地图',
+              elapsedMs: hit.res.elapsedMs,
+              capturedAt: hit.t,
+              cached: true,
+            }
+          : {
+              kind: 'cache',
+              mirror: hit.res.mirror,
+              elapsedMs: hit.res.elapsedMs,
+              osmTimestamp: hit.res.osmTimestamp,
+              capturedAt: hit.t,
+            });
+        loadingKey = null;
+        reconcile();
+        return;
+      }
     }
   }
   if (seq !== loadSeq) return;
@@ -809,28 +836,114 @@ async function loadArea(
         capturedAt: Date.now(),
       };
     } else {
-      const res = await queryOverpass({
-        lat: center.lat,
-        lon: center.lon,
-        radius,
-        signal: loading.controller.signal,
-        onProgress: (p) => {
+      // 先查 OSM（Overpass）：若一条线路都没有（中小城市 OSM 往往只标了站台甚至完全没标），
+      // 或 Overpass 本身查询失败，且配置了高德 key，则回退到高德地图。
+      let osmData: RawData | null = null;
+      let osmSource: SourceInfo | null = null;
+      let osmError: unknown = null;
+      const amapReady = hasAmapKey() && amapCovers(center.lat, center.lon);
+      // 配置了高德时给 Overpass 一个短期限：公共镜像经常 502 / 卡住，别让用户干等一两分钟
+      const osmCtrl = new AbortController();
+      let osmTimedOut = false;
+      const onOuterAbort = () => osmCtrl.abort();
+      loading.controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+      const osmTimer = amapReady
+        ? window.setTimeout(() => {
+            osmTimedOut = true;
+            osmCtrl.abort();
+          }, 10_000)
+        : 0;
+      try {
+        const res = await queryOverpass({
+          lat: center.lat,
+          lon: center.lon,
+          radius,
+          signal: osmCtrl.signal,
+          onProgress: (p) => {
+            if (seq !== loadSeq || osmCtrl.signal.aborted) return;
+            loading.mirror = p.mirror;
+            loading.attempt = p.attempt;
+            renderNotice();
+          },
+        });
+        if (seq !== loadSeq) return;
+        const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
+        osmData = compactRaw(res.data);
+        osmSource = { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp };
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        if (loading.controller.signal.aborted) throw err;
+        if (err instanceof Error && err.name === 'AbortError' && !osmTimedOut) throw err;
+        osmError = osmTimedOut ? new Error('OSM（Overpass）10 秒内没有返回结果') : err;
+      } finally {
+        window.clearTimeout(osmTimer);
+        loading.controller.signal.removeEventListener('abort', onOuterAbort);
+      }
+      const osmSummary = osmData ? summarizeRaw(osmData) : null;
+      const tryAmap = amapReady && (!osmSummary || osmSummary.lineCount === 0);
+      if (tryAmap) {
+        loading.provider = 'amap';
+        loading.mirror = null;
+        loading.attempt = 0;
+        renderNotice();
+        try {
+          const res = await queryAmapRaw({
+            lat: center.lat,
+            lon: center.lon,
+            radius,
+            signal: loading.controller.signal,
+            force,
+            onProgress: (p) => {
+              if (seq !== loadSeq) return;
+              loading.provider = 'amap';
+              loading.mirror = p.text;
+              loading.attempt = p.attempt ?? 1;
+              renderNotice();
+            },
+          });
           if (seq !== loadSeq) return;
-          loading.mirror = p.mirror;
-          loading.attempt = p.attempt;
-          renderNotice();
-        },
-      });
-      if (seq !== loadSeq) return;
-      endLoading(loading);
-      const osmTimestamp = res.data?.osm3s?.timestamp_osm_base ?? null;
-      data = compactRaw(res.data);
-      cacheSet(cacheKey, {
-        res: { data, mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp },
-      });
-      source = { kind: 'live', mirror: res.mirror, elapsedMs: res.elapsedMs, osmTimestamp };
+          data = compactRaw(res.raw);
+          cacheSet(cacheKey, {
+            res: {
+              data,
+              source: 'amap',
+              cityName: res.cityName,
+              mirror: '高德地图',
+              elapsedMs: res.elapsedMs,
+              osmTimestamp: null,
+            },
+          });
+          source = {
+            kind: 'amap',
+            label: res.cityName || '高德地图',
+            cityName: res.cityName,
+            mirror: '高德地图',
+            elapsedMs: res.elapsedMs,
+            capturedAt: Date.now(),
+          };
+        } catch (amapErr) {
+          if (seq !== loadSeq) return;
+          if (amapErr instanceof Error && amapErr.name === 'AbortError') throw amapErr;
+          if (osmError) console.warn('[amap] 高德回退也失败，OSM 原错误：', osmError);
+          throw amapErr;
+        }
+      } else if (osmData && osmSource) {
+        data = osmData;
+        source = osmSource;
+        cacheSet(cacheKey, {
+          res: {
+            data,
+            mirror: osmSource.mirror ?? null,
+            elapsedMs: osmSource.elapsedMs,
+            osmTimestamp: osmSource.osmTimestamp ?? null,
+          },
+        });
+      } else {
+        throw osmError ?? new Error('OpenStreetMap 查询失败');
+      }
     }
     if (seq !== loadSeq) return;
+    endLoading(loading);
     state.areaStore.set(key, makeRecord(anchor, data, source));
     loadingKey = null;
     reconcile();
@@ -888,6 +1001,7 @@ function startLoading(
     mirror: null,
     attempt: 0,
     tickTimer: 0,
+    provider: 'osm',
   };
   state.loading = loading;
   loading.tickTimer = setInterval(() => {
@@ -1334,17 +1448,24 @@ function renderNotice(): void {
   if (loading) {
     const sec = Math.max(0, Math.round((performance.now() - loading.startedAt) / 1000));
     const isCity = loading.kind === 'city';
+    const isAmap = loading.provider === 'amap';
     const city = isCity ? findCity(state.center.lat, state.center.lon) : null;
-    const title = isCity
+    const title = isAmap
       ? loading.mirror
-        ? `正在下载 ${city?.label || '当前城市'} 全市公交 · 节点 ${loading.mirror}`
-        : `正在准备下载 ${city?.label || '当前城市'} 全市公交数据…`
-      : loading.mirror
-        ? `正在查询 OpenStreetMap · 节点 ${loading.mirror}`
-        : '正在连接 Overpass 镜像…';
-    const detail = isCity
-      ? `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 一次拉取全城站点与线路，体积较大，下载后长期保存在本机`
-      : `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 公共节点通常需 10–60 秒，结果会缓存 6 小时`;
+        ? `正在查询高德地图 · ${loading.mirror}`
+        : '正在连接高德地图…'
+      : isCity
+        ? loading.mirror
+          ? `正在下载 ${city?.label || '当前城市'} 全市公交 · 节点 ${loading.mirror}`
+          : `正在准备下载 ${city?.label || '当前城市'} 全市公交数据…`
+        : loading.mirror
+          ? `正在查询 OpenStreetMap · 节点 ${loading.mirror}`
+          : '正在连接 Overpass 镜像…';
+    const detail = isAmap
+      ? `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · OSM 缺少这一带的线路数据，改用高德地图获取公交站、线路几何与站序；结果会缓存`
+      : isCity
+        ? `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 一次拉取全城站点与线路，体积较大，下载后长期保存在本机`
+        : `第 ${loading.attempt || 1} 次尝试 · 已等待 ${sec} 秒 · 公共节点通常需 10–60 秒，结果会缓存 6 小时`;
     els.notice.className = 'notice loading';
     els.notice.replaceChildren(
       h('div', { class: 'spinner', 'aria-hidden': 'true' }),
@@ -1443,6 +1564,11 @@ function lineSubtitle(line: Line): string {
   return `${dirs.slice(0, 2).join(' · ')} 等 ${dirs.length} 个方向`;
 }
 
+/** 当前面板数据是否来自高德回退 */
+function isAmapSource(): boolean {
+  return state.source?.kind === 'amap';
+}
+
 function renderLineDetail(line: Line): HTMLElement {
   const nodes: Array<HTMLElement | null> = [];
   const dirTexts = [...new Set(line.dirs.map((d) => d.dir).filter(Boolean))];
@@ -1530,11 +1656,17 @@ function renderLineDetail(line: Line): HTMLElement {
 
   if (!line.segments.length) {
     nodes.push(
-      h('p', { class: 'detail-note' }, 'OSM 里这条线路关系没有路径几何，地图上画不出线，只能列出站点。'),
+      h(
+        'p',
+        { class: 'detail-note' },
+        isAmapSource()
+          ? '高德地图没有返回这条线路的路径几何，地图上画不出线，只能列出站点。'
+          : 'OSM 里这条线路关系没有路径几何，地图上画不出线，只能列出站点。',
+      ),
     );
   } else if (!line.displayStopKeys.length) {
     nodes.push(
-      h('p', { class: 'detail-note' }, '这条关系包含半径内的途经节点，但成员里没有可识别的站点信息。'),
+      h('p', { class: 'detail-note' }, '这条线路包含半径内的途经节点，但成员里没有可识别的站点信息。'),
     );
   }
 
@@ -1550,24 +1682,34 @@ function renderLineDetail(line: Line): HTMLElement {
     );
   }
 
-  const relId = line.relIds[0];
-  nodes.push(
-    h(
-      'div',
-      { class: 'detail-note' },
-      `${line.relIds.length} 个 OSM 路径关系 · ${line.segments.length} 段路径 · `,
+  if (isAmapSource()) {
+    nodes.push(
       h(
-        'a',
-        {
-          class: 'detail-link',
-          href: `https://www.openstreetmap.org/relation/${relId}`,
-          target: '_blank',
-          rel: 'noreferrer',
-        },
-        '在 OSM 查看来源',
+        'div',
+        { class: 'detail-note' },
+        `${line.relIds.length} 条高德公交线路 · ${line.segments.length} 段路径 · 线路与站序取自高德地图`,
       ),
-    ),
-  );
+    );
+  } else {
+    const relId = line.relIds[0];
+    nodes.push(
+      h(
+        'div',
+        { class: 'detail-note' },
+        `${line.relIds.length} 个 OSM 路径关系 · ${line.segments.length} 段路径 · `,
+        h(
+          'a',
+          {
+            class: 'detail-link',
+            href: `https://www.openstreetmap.org/relation/${relId}`,
+            target: '_blank',
+            rel: 'noreferrer',
+          },
+          '在 OSM 查看来源',
+        ),
+      ),
+    );
+  }
   return h('div', { class: 'line-detail' }, nodes);
 }
 
@@ -1578,14 +1720,18 @@ function renderLinesTab(): HTMLElement | DocumentFragment {
     return emptyState({
       art: 'bus',
       title: '这个范围里没有找到公交站',
-      desc: 'OSM 在这一带可能没有标注站台。试试放大半径、换一个位置，或直接点「地图选点」到路口试试。',
+      desc: isAmapSource()
+        ? '高德地图在这一带也没有返回公交站。试试放大半径、换个位置，或直接点「地图选点」到主干道路口试试。'
+        : 'OSM 在这一带可能没有标注站台。试试放大半径、换一个位置，或直接点「地图选点」到路口试试。',
     });
   }
   if (!model.lines.length) {
     return emptyState({
       art: 'route',
       title: `找到 ${model.stops.length} 个站点，但没有线路关系包含它们`,
-      desc: '通常是 OSM 只画了站台、还没画 route 关系；可以换到更中心的位置试试。',
+      desc: isAmapSource()
+        ? '高德地图只返回了站台、没有可用的线路信息；可以换个位置再试。'
+        : '通常是 OSM 只画了站台、还没画 route 关系；可以换到更中心的位置试试。',
     });
   }
 
@@ -1837,6 +1983,7 @@ function renderSelChain(): void {
 
 function sourceText(): string {
   if (state.loading) {
+    if (state.loading.provider === 'amap') return '正在查询高德地图实时数据…';
     return state.loading.kind === 'city' ? '正在下载城市公交数据…' : '正在查询 Overpass 实时数据…';
   }
   if (state.error) {
@@ -1858,6 +2005,12 @@ function sourceText(): string {
   }
   if (s.kind === 'demo') {
     return `内置示例快照 · ${s.label || ''} · OSM 数据 ${fmtTime(s.osmTimestamp)} · 采集 ${fmtTime(s.capturedAt)}`;
+  }
+  if (s.kind === 'amap') {
+    const when = s.cached
+      ? `本机缓存 · 采集于 ${fmtTime(s.capturedAt)}`
+      : `实时查询 · 用时 ${((s.elapsedMs ?? 0) / 1000).toFixed(1)} 秒`;
+    return `高德地图 · ${s.label || '当前城市'} · ${when}（坐标已从 GCJ-02 纠偏到 WGS-84）`;
   }
   if (s.kind === 'cache') {
     return `本地缓存 · ${s.mirror || 'overpass'} · 采集 ${fmtTime(s.capturedAt)} · OSM 数据 ${fmtTime(s.osmTimestamp)}`;
@@ -1888,7 +2041,29 @@ function syncControls(): void {
   els.footSource.title = src;
 }
 
+function syncAttribution(): void {
+  const amap = state.source?.kind === 'amap' || state.loading?.provider === 'amap';
+  if (amap) {
+    els.footAttr.replaceChildren(
+      '数据 © ',
+      h('a', { href: 'https://www.amap.com/', target: '_blank', rel: 'noreferrer' }, '高德地图'),
+      '（GCJ-02 已纠偏为 WGS-84）',
+    );
+  } else {
+    els.footAttr.replaceChildren(
+      '数据 © ',
+      h(
+        'a',
+        { href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noreferrer' },
+        'OpenStreetMap',
+      ),
+      ' contributors（ODbL）',
+    );
+  }
+}
+
 function renderAll(): void {
+  syncAttribution();
   renderNotice();
   renderSelChain();
   renderStats();

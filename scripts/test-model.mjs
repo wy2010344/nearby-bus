@@ -5,7 +5,19 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from '../src/transit.ts';
+import { buildModel, buildConflictGraph, compactRaw, summarizeRaw, haversine } from '../src/transit.ts';
+import {
+  gcj02ToWgs84,
+  wgs84ToGcj02,
+  parseAmapLineNames,
+  cleanAmapStopName,
+  parseAmapLineEnds,
+  matchesAmapLineName,
+  parseAmapPolyline,
+  amapPoiId,
+  parseAmapBusstops,
+  buildAmapRaw,
+} from '../src/amap.ts';
 import { buildCityQuery } from '../src/overpass.ts';
 import { CITIES, findCity } from '../src/cities.ts';
 import { assignColors, makeCandidates, adaptColorForTheme, hexToOklch } from '../src/colors.ts';
@@ -611,6 +623,75 @@ check(deriveAnchors(origin, [lineItem('x')]).length === 1, '清掉第二级：�
 const snapshot = JSON.stringify(anchors);
 deriveAnchors(origin, replacedStack);
 check(JSON.stringify(anchors) === snapshot && deriveAnchors(origin, replacedStack).length === 2, '推导是纯函数：重复调用结果稳定');
+
+// 高德回退：坐标系纠偏、线路名匹配、RawData 组装与全程站点合并
+{
+  const w = { lat: 24.352, lon: 102.543 };
+  const g = wgs84ToGcj02(w.lat, w.lon);
+  check(haversine(w.lat, w.lon, g.lat, g.lon) > 100, 'GCJ-02 偏移明显（约数百米）');
+  const back = gcj02ToWgs84(g.lat, g.lon);
+  check(haversine(w.lat, w.lon, back.lat, back.lon) < 1.5, 'GCJ-02 → WGS-84 迭代纠偏误差 < 1.5 m');
+
+  check(
+    JSON.stringify(parseAmapLineNames('13路;26路;(停运)高铁临3线；7路红塔区工业园区定时车')) ===
+      JSON.stringify(['13路', '26路', '7路红塔区工业园区定时车']),
+    'address 拆分线路名并过滤停运线路',
+  );
+  check(cleanAmapStopName('小庙街(棋阳路)(公交站)') === '小庙街(棋阳路)', '公交站 POI 名称去掉「(公交站)」后缀');
+  check(amapPoiId('BV10524203') === 10524203 && amapPoiId('BV10524203') === amapPoiId('BV10524203'), 'POI id 稳定映射为数字节点 id');
+
+  check(matchesAmapLineName('13路(万商汇--北市区花鸟市场)', '13路'), '匹配同编号双向线路');
+  check(!matchesAmapLineName('华宁13路(茂地村--华宁客运站)', '13路'), '不把华宁13路混进 13路');
+  check(!matchesAmapLineName('25路(第三人民医院新址)(第三人民医院新址(冯井路)--市工人文化宫)', '25路'), '带支线括号的线路不混进基础 25路');
+  check(
+    matchesAmapLineName('25路(第三人民医院新址)(第三人民医院新址(冯井路)--市工人文化宫)', '25路(第三人民医院新址)'),
+    '线路名本身带括号时能匹配对应支线',
+  );
+  const e13 = parseAmapLineEnds('13路(万商汇--北市区花鸟市场)');
+  check(e13.from === '万商汇' && e13.to === '北市区花鸟市场', '线路方向起终点解析正确');
+  const e25 = parseAmapLineEnds('25路(第三人民医院新址)(第三人民医院新址(冯井路)--市工人文化宫)');
+  check(e25.from === '第三人民医院新址(冯井路)' && e25.to === '市工人文化宫', '嵌套括号的支线起终点解析正确');
+
+  const gcjA = wgs84ToGcj02(24.35, 102.54);
+  const gcjB = wgs84ToGcj02(24.358, 102.54);
+  const line = parseAmapPolyline(`${gcjA.lon},${gcjA.lat};${gcjB.lon},${gcjB.lat};${gcjB.lon},${gcjB.lat}`);
+  check(line.length === 2, 'polyline 解析去重');
+  check(haversine(24.35, 102.54, line[0][1], line[0][0]) < 1.5, 'polyline 坐标已纠偏回 WGS-84');
+
+  const stopsRaw = parseAmapBusstops([
+    { id: 'BV1', name: '甲站(公交站)', location: `${gcjA.lon},${gcjA.lat}`, sequence: '2' },
+    { id: 'BV2', name: '丙站(公交站)', location: `${gcjB.lon},${gcjB.lat}`, sequence: '1' },
+    { id: 'BV2', name: '丙站(公交站)', location: `${gcjB.lon},${gcjB.lat}`, sequence: '3' },
+  ]);
+  check(stopsRaw.length === 2 && stopsRaw[0].name === '丙站' && stopsRaw[1].name === '甲站', 'busstops 按 sequence 排序、清理站名并去重');
+  check(stopsRaw.every((s) => Number.isInteger(s.id) && s.id > 0), 'busstops 的 BV id 映射为稳定数字节点 id');
+  check(haversine(24.35, 102.54, stopsRaw[1].lat, stopsRaw[1].lon) < 1.5, 'busstops 坐标纠偏到 WGS-84');
+
+  const stopA = { id: 1, name: '甲站', lat: 24.35, lon: 102.54, lines: ['测试1路'] };
+  const stopC = { id: 2, name: '乙站', lat: 24.354, lon: 102.54, lines: ['测试1路'] };
+  const stopB = { id: 3, name: '丙站', lat: 24.358, lon: 102.54, lines: ['测试1路'] };
+  const route = {
+    id: 900000000001,
+    key: '测试1路',
+    name: '测试1路(甲站--丙站)',
+    from: '甲站',
+    to: '丙站',
+    points: [
+      [102.54, 24.35],
+      [102.54, 24.358],
+    ],
+    stops: [stopA, stopC, stopB],
+  };
+  const rawA = compactRaw(buildAmapRaw([stopA, stopC], [route]));
+  const mA = buildModel(rawA, { lat: 24.35, lon: 102.54, radius: 500 });
+  check(mA.lines.length === 1 && mA.lines[0].badge === '测试1路', '高德 RawData 能构造成线路模型');
+  check(mA.lines[0].dirs.length === 1 && mA.lines[0].dirs[0].dir === '甲站 → 丙站', '线路方向与 geometry 来自高德 polyline');
+  const allA = mA.lines[0].dirs[0].allStops;
+  check(mA.stops.length === 2, '半径内只有甲、乙两站（丙站在范围外不进入站点列表）');
+  check(allA.length === 3 && allA.map((s) => s.name).join(',') === '甲站,乙站,丙站', '线路全程站点由 busstops 一次带回并按站序排好');
+  check(allA[2].inRadius === false && allA[2].drawn === true, '范围外站点被标为半径外且落在已绘轨迹上');
+  check(mA.hasFullStopData === true, '一次查询就带全全程站点（无需二次请求）');
+}
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);

@@ -17,6 +17,10 @@ export interface PointCacheEntry {
     mirror?: string | null;
     elapsedMs?: number;
     osmTimestamp?: string | null;
+    /** 数据来源：缺省为 OSM（Overpass）；'amap' 表示高德地图回退结果 */
+    source?: 'amap';
+    /** 高德城市名（补全线路全程站点时用） */
+    cityName?: string;
   };
   t: number;
 }
