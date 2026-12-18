@@ -26,14 +26,12 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 
 ### 可选：启用高德地图回退
 
-中小城市的 OSM 公交数据经常缺失（例如玉溪主城区 10 km 内只有 2 个 `bus_stop` 节点、0 条线路关系）。配置高德「Web 服务」key 后，按点查询会先试 OSM；若没有线路、或 Overpass 10 秒内没结果/失败，就自动改用高德：
+中小城市的 OSM 公交数据经常缺失（例如玉溪主城区 10 km 内只有 2 个 `bus_stop` 节点、0 条线路关系）。在页面右上角的 **数据源设置（齿轮按钮）** 里填入高德「Web 服务」key 并保存后，按点查询会先试 OSM；若没有线路、或 Overpass 10 秒内没结果/失败，就自动改用高德：
 
-```bash
-cp .env.example .env.local          # 编辑 .env.local，填 AMAP_KEY=<你的高德 Web 服务 key>
-npm run build                       # 构建时把 key 注入 dist/app.js（.env.local 不进仓库）
-```
-
-也可以临时在浏览器控制台写 `localStorage['nearby-bus:amap-key'] = '你的key'` 覆盖，无需重新构建。**注意**：这是纯静态前端，key 会出现在打包产物和浏览器请求里，只适合本地/自用；部署到公网时请在高德控制台限制域名/IP 白名单，或改走自建代理，并注意不要提交 `.env.local`。
+- key **不写进源码、也不参与构建**：只保存在当前浏览器的 `localStorage['nearby-bus:amap-key']`，请求时由浏览器直接发给 `restapi.amap.com`，不经过本应用的其他位置；换设备或清除站点数据后需要重新填写，随时可在同一弹窗里清除。
+- 弹窗里带状态提示（已保存 / 未配置，已保存时只显示首尾 4 位）、显示/隐藏切换，以及高德开放平台控制台链接。
+- 没有配置 key 时，如果当前位置 OSM 没有线路或查询失败，空状态和错误提示里会出现「配置高德 Key」按钮，保存后自动重新查询当前范围。
+- 纯静态前端无法对浏览器里的 key 做绝对保密：部署到公网时请在高德控制台限制域名 / IP 白名单，或改走自建代理。
 
 打开后先显示内置的昆明 · 南屏街快照（`data/demo-data.js`），不联网也能看；随即自动请求浏览器定位，拿到位置就切到「你所在位置 + 上次选的半径」，没拿到则保留示例并提示可以改用「地图选点」。
 
@@ -159,7 +157,7 @@ src/
   cities.ts             6 个城市的城区 bbox 与查找
   cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）
 scripts/
-  build.mjs             esbuild 打包脚本（--watch 可监听重建；读取 .env.local / 环境变量 AMAP_KEY 注入产物）
+  build.mjs             esbuild 打包脚本（--watch 可监听重建；不包含任何 key，高德 key 由界面配置并保存在本机）
   serve.mjs             零依赖静态服务器
   fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → data/demo-raw.json / demo-data.js
   test-model.mjs        纯逻辑测试（node scripts/test-model.mjs 或 npm test）

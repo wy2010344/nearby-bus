@@ -5,7 +5,7 @@
  * 数据：Overpass API（公共镜像，带本地 IndexedDB 缓存）+ 内置示例快照（data/demo-data.js，离线可用）
  */
 import { queryOverpass, queryCityOverpass } from './overpass.ts';
-import { amapCovers, hasAmapKey, queryAmapRaw } from './amap.ts';
+import { amapCovers, amapKey, hasAmapKey, queryAmapRaw, setAmapKey } from './amap.ts';
 import { findCity } from './cities.ts';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.ts';
 import { placeSelection, deriveAnchors, areaKey } from './selection.ts';
@@ -164,11 +164,21 @@ const els = {
   btnRefresh: byId<HTMLButtonElement>('btn-refresh'),
   btnBasemap: byId<HTMLButtonElement>('btn-basemap'),
   btnTheme: byId<HTMLButtonElement>('btn-theme'),
+  btnSettings: byId<HTMLButtonElement>('btn-settings'),
   btnSheet: byId<HTMLButtonElement>('btn-sheet'),
   sheetSummary: byId<HTMLElement>('sheet-summary'),
   sheetAction: byId<HTMLElement>('sheet-action'),
   tip: byId<HTMLDivElement>('tip'),
   toast: byId<HTMLDivElement>('toast'),
+  dlgSettings: byId<HTMLDialogElement>('dlg-settings'),
+  formSettings: byId<HTMLFormElement>('settings-form'),
+  inpAmapKey: byId<HTMLInputElement>('inp-amap-key'),
+  amapKeyStatus: byId<HTMLElement>('amap-key-status'),
+  btnKeyEye: byId<HTMLButtonElement>('btn-amap-key-eye'),
+  btnAmapClear: byId<HTMLButtonElement>('btn-amap-clear'),
+  btnAmapSave: byId<HTMLButtonElement>('btn-amap-save'),
+  btnSettingsClose: byId<HTMLButtonElement>('btn-settings-close'),
+  btnSettingsCancel: byId<HTMLButtonElement>('btn-settings-cancel'),
 };
 
 /* ---------------- 类型 ---------------- */
@@ -1495,6 +1505,9 @@ function renderNotice(): void {
 
   if (error) {
     const demo = getDemo();
+    const keyIssue =
+      amapCovers(state.center.lat, state.center.lon) &&
+      (!hasAmapKey() || /高德|key/i.test(error.message));
     els.notice.className = 'notice error';
     els.notice.replaceChildren(
       h('b', {}, error.kind === 'city' ? '城市数据下载失败' : '实时查询没有成功'),
@@ -1503,6 +1516,7 @@ function renderNotice(): void {
         'div',
         { class: 'notice-actions' },
         h('button', { class: 'btn', type: 'button', onClick: () => retryQuery() }, '重试'),
+        keyIssue ? amapConfigButton(hasAmapKey() ? '修改高德 Key' : '配置高德 Key') : null,
         demo
           ? h('button', { class: 'btn', type: 'button', onClick: () => loadDemo() }, '载入内置示例')
           : null,
@@ -1533,13 +1547,24 @@ function renderNotice(): void {
 
 /* ---------------- 渲染：列表 ---------------- */
 
-function emptyState({ art = 'bus', title, desc }: { art?: string; title: string; desc?: string }): HTMLElement {
+function emptyState({
+  art = 'bus',
+  title,
+  desc,
+  action = null,
+}: {
+  art?: string;
+  title: string;
+  desc?: string;
+  action?: HTMLElement | null;
+}): HTMLElement {
   return h(
     'div',
     { class: 'empty' },
     h('div', { class: 'empty-art' }, icon(art)),
     h('strong', {}, title),
     desc ? h('span', {}, desc) : null,
+    action,
   );
 }
 
@@ -1723,6 +1748,7 @@ function renderLinesTab(): HTMLElement | DocumentFragment {
       desc: isAmapSource()
         ? '高德地图在这一带也没有返回公交站。试试放大半径、换个位置，或直接点「地图选点」到主干道路口试试。'
         : 'OSM 在这一带可能没有标注站台。试试放大半径、换一个位置，或直接点「地图选点」到路口试试。',
+      action: shouldSuggestAmapKey() ? amapConfigButton() : null,
     });
   }
   if (!model.lines.length) {
@@ -1732,6 +1758,7 @@ function renderLinesTab(): HTMLElement | DocumentFragment {
       desc: isAmapSource()
         ? '高德地图只返回了站台、没有可用的线路信息；可以换个位置再试。'
         : '通常是 OSM 只画了站台、还没画 route 关系；可以换到更中心的位置试试。',
+      action: shouldSuggestAmapKey() ? amapConfigButton() : null,
     });
   }
 
@@ -2071,6 +2098,91 @@ function renderAll(): void {
   renderList();
   syncControls();
   renderSheet();
+  renderSettingsButton();
+}
+
+/* ---------------- 数据源设置：高德 Key（仅存本机 localStorage） ---------------- */
+
+function maskAmapKey(k: string): string {
+  if (k.length <= 8) return `${k.slice(0, 2)}…${k.slice(-2)}`;
+  return `${k.slice(0, 4)}…${k.slice(-4)}`;
+}
+
+function amapConfigButton(label = '配置高德 Key'): HTMLButtonElement {
+  return h('button', { class: 'btn', type: 'button', onClick: () => openSettings() }, label) as HTMLButtonElement;
+}
+
+/** 当前坐标在中国大陆、OSM 没数据或查询失败，且还没配高德 Key 时，才提示去配置 */
+function shouldSuggestAmapKey(): boolean {
+  if (hasAmapKey()) return false;
+  if (!amapCovers(state.center.lat, state.center.lon)) return false;
+  if (state.error) return true;
+  return !state.model || state.model.stats.lineCount === 0;
+}
+
+function renderSettingsButton(): void {
+  const has = !!amapKey();
+  const label = has ? '数据源设置（高德 Key 已配置）' : '数据源设置（高德 Key 未配置）';
+  els.btnSettings.title = label;
+  els.btnSettings.setAttribute('aria-label', label);
+  els.btnSettings.classList.toggle('is-unset', !has);
+}
+
+function renderAmapKeyStatus(): void {
+  const saved = amapKey();
+  els.amapKeyStatus.className = `dlg-status${saved ? ' is-ok' : ''}`;
+  els.amapKeyStatus.replaceChildren(
+    h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+    saved ? `已保存在本机：${maskAmapKey(saved)}` : '未配置 · 目前只使用 OpenStreetMap / Overpass',
+  );
+  renderSettingsButton();
+}
+
+function openSettings(): void {
+  if (els.dlgSettings.open) return;
+  els.inpAmapKey.value = amapKey();
+  els.inpAmapKey.type = 'password';
+  els.btnKeyEye.textContent = '显示';
+  els.btnKeyEye.setAttribute('aria-pressed', 'false');
+  renderAmapKeyStatus();
+  els.dlgSettings.showModal();
+  requestAnimationFrame(() => {
+    els.inpAmapKey.focus();
+    els.inpAmapKey.select();
+  });
+}
+
+function closeSettings(): void {
+  if (els.dlgSettings.open) els.dlgSettings.close();
+}
+
+function saveAmapKeyFromDialog(): void {
+  const hadKey = hasAmapKey();
+  const next = els.inpAmapKey.value.trim();
+  const ok = setAmapKey(next);
+  closeSettings();
+  if (!ok && next) {
+    toast('浏览器存储不可用，Key 无法保存到本机（请检查隐私模式或存储权限）', 'error', 5200);
+    renderAll();
+    return;
+  }
+  const hasKey = hasAmapKey();
+  renderAmapKeyStatus();
+  if (!hasKey) {
+    toast(hadKey || next === '' ? '已清除保存在本机的高德 Key' : '未填写 Key，未做更改', 'info', 3000);
+    renderAll();
+    return;
+  }
+  // 之前没有 Key（或当前正因为没线路/报错而失败）时，保存后自动重查当前范围
+  const failed = !!state.error || !state.model || state.model.stats.lineCount === 0;
+  if (!state.loading && (!hadKey || failed)) {
+    toast('已保存高德 Key 到本机，正在重新查询当前范围…', 'info', 3600);
+    renderAll();
+    runQuery({ force: true });
+  } else {
+    toast('已保存高德 Key 到本机，仅保存在这个浏览器里', 'info', 3000);
+    renderAll();
+  }
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -2114,6 +2226,34 @@ function bindEvents(): void {
     themeController.cycle();
   });
 
+  // 数据源设置（高德 Key）：只读写本机 localStorage，不写进代码
+  els.btnSettings.addEventListener('click', () => openSettings());
+  els.btnSettingsClose.addEventListener('click', () => closeSettings());
+  els.btnSettingsCancel.addEventListener('click', () => closeSettings());
+  els.formSettings.addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveAmapKeyFromDialog();
+  });
+  els.btnAmapClear.addEventListener('click', () => {
+    els.inpAmapKey.value = '';
+    setAmapKey('');
+    renderAmapKeyStatus();
+    renderAll();
+    toast('已清除保存在本机的高德 Key', 'info', 3000);
+    els.inpAmapKey.focus();
+  });
+  els.btnKeyEye.addEventListener('click', () => {
+    const show = els.inpAmapKey.type === 'password';
+    els.inpAmapKey.type = show ? 'text' : 'password';
+    els.btnKeyEye.textContent = show ? '隐藏' : '显示';
+    els.btnKeyEye.setAttribute('aria-pressed', String(show));
+    els.inpAmapKey.focus();
+  });
+  // 点弹窗外的遮罩关闭
+  els.dlgSettings.addEventListener('click', (e) => {
+    if (e.target === els.dlgSettings) closeSettings();
+  });
+
   // 滑块：拖动时实时改半径圆与读数，停下后再刷新数据
   els.rngRadius.addEventListener('input', () => {
     const r = sliderToRadius(els.rngRadius.value);
@@ -2142,6 +2282,8 @@ function bindEvents(): void {
 
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    // 设置弹窗打开时，Esc 交给原生 dialog 关闭，不要顺带清掉地图选择
+    if (els.dlgSettings.open) return;
     if (state.pickMode) {
       setPickMode(false);
       return;

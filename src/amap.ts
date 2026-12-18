@@ -11,15 +11,16 @@
  *      交给 transit.buildModel 复用投影排序、裁剪、方向、沿途站点等全部逻辑。
  *
  * 高德坐标是 GCJ-02，底图（OpenFreeMap / OSM）是 WGS-84，所有进出坐标都做纠偏。
- * key 由构建时注入（.env.local 的 AMAP_KEY），不写进仓库源码；也可在控制台用
- * localStorage['nearby-bus:amap-key'] 临时覆盖。
+ * key 不写进源码也不参与构建：由用户在界面「数据源设置」里填写，只保存在本机
+ * localStorage（键 nearby-bus:amap-key），随请求直接发往高德，不经过本应用其他位置。
  */
 import { cacheGet, cacheSet } from './cache.ts';
 import type { LatLon, LonLat, RawData, RawElement, RawMember } from './types.ts';
 
-declare const __AMAP_KEY__: string | undefined;
-
 const HOST = 'https://restapi.amap.com';
+
+/** 本机保存高德 key 的 localStorage 键（界面设置与测试共用） */
+export const AMAP_KEY_STORAGE = 'nearby-bus:amap-key';
 const AROUND_TTL_MS = 6 * 60 * 60 * 1000;
 const LINE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const POI_PAGE_SIZE = 25;
@@ -39,12 +40,24 @@ export class AmapError extends Error {
 
 export function amapKey(): string {
   try {
-    const saved = localStorage.getItem('nearby-bus:amap-key');
+    const saved = localStorage.getItem(AMAP_KEY_STORAGE);
     if (saved && saved.trim()) return saved.trim();
   } catch {
     /* localStorage 不可用 */
   }
-  return typeof __AMAP_KEY__ === 'string' ? __AMAP_KEY__.trim() : '';
+  return '';
+}
+
+/** 保存或清除高德 key；返回是否成功写入本机存储 */
+export function setAmapKey(value: string): boolean {
+  const v = value.trim();
+  try {
+    if (v) localStorage.setItem(AMAP_KEY_STORAGE, v);
+    else localStorage.removeItem(AMAP_KEY_STORAGE);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function hasAmapKey(): boolean {

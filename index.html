@@ -66,6 +66,9 @@
         <button id="btn-theme" class="btn btn-icon" type="button" title="主题：自动" aria-label="主题：自动">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg>
         </button>
+        <button id="btn-settings" class="btn btn-icon btn-settings" type="button" title="数据源设置（高德 Key）" aria-label="数据源设置（高德 Key）" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
       </div>
       <div class="radius-ctl">
         <div class="radius-head">
@@ -102,6 +105,34 @@
       </div>
     </footer>
   </aside>
+
+  <dialog id="dlg-settings" class="dlg" aria-labelledby="dlg-settings-title">
+    <form id="settings-form" class="dlg-card" novalidate>
+      <div class="dlg-head">
+        <h2 id="dlg-settings-title">数据源设置</h2>
+        <button id="btn-settings-close" class="btn btn-icon dlg-close" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="dlg-body">
+        <label class="field-label" for="inp-amap-key">高德地图 Web 服务 Key（可选）</label>
+        <p class="dlg-desc">OpenStreetMap 缺少这一带的公交线路时，会用高德地图补全站点、线路走向与全程站点。Key 只保存在这台设备的浏览器里，请求时直接发给高德，不会写进程序代码，也不会上传到别处。</p>
+        <div class="key-field">
+          <input id="inp-amap-key" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="粘贴高德「Web 服务」Key" aria-describedby="amap-key-status" />
+          <button id="btn-amap-key-eye" class="btn key-eye" type="button" aria-pressed="false" title="显示 / 隐藏 Key">显示</button>
+        </div>
+        <div id="amap-key-status" class="dlg-status" role="status"></div>
+        <p class="dlg-hint">在高德开放平台创建 Key 时，服务平台请选「Web 服务」，建议再设置域名或 IP 白名单。清空后保存（或点「清除」）即可移除本机保存的 Key；换设备或清除站点数据后需要重新填写。</p>
+        <a class="dlg-link" href="https://console.amap.com/dev/key/app" target="_blank" rel="noreferrer">打开高德开放平台控制台 ↗</a>
+      </div>
+      <div class="dlg-foot">
+        <button id="btn-amap-clear" class="btn dlg-danger" type="button">清除</button>
+        <span class="dlg-spacer"></span>
+        <button id="btn-settings-cancel" class="btn" type="button">取消</button>
+        <button id="btn-amap-save" class="btn btn-accent" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="tip" class="tip" hidden></div>
   <div id="toast" class="toast" role="status" hidden></div>
