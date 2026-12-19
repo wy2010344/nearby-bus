@@ -129,7 +129,7 @@ export function compactRaw(raw: RawData | null | undefined): RawData {
           if (m[0] === 'w') {
             members.push((m[2] ? ['w', m[1], m[2]] : ['w', m[1]]) as CompactMemberTuple);
           } else if (m[0] === 'n') {
-            members.push(['n', m[1]]);
+            members.push((m[2] ? ['n', m[1], m[2]] : ['n', m[1]]) as CompactMemberTuple);
           }
           continue;
         }
@@ -153,7 +153,14 @@ export function compactRaw(raw: RawData | null | undefined): RawData {
           }
           members.push((geom ? ['w', m.ref, geom] : ['w', m.ref]) as CompactMemberTuple);
         } else if (m?.type === 'node') {
-          members.push(['n', m.ref]);
+          // 沿边停靠的站点成员自带坐标时，压成 ['n', ref, [lon, lat]]（微度整数）保留下来，
+          // 否则紧凑存储后半径外的沿途站点会全部丢失（只剩半径内节点元素）
+          const role = String(m.role || '');
+          if (/^(stop|platform)/.test(role) && typeof m.lat === 'number' && typeof m.lon === 'number') {
+            members.push(['n', m.ref, [toMicro(m.lon), toMicro(m.lat)]] as CompactMemberTuple);
+          } else {
+            members.push(['n', m.ref]);
+          }
         }
       }
       elements.push({ type: 'relation', id: el.id, tags, members });
@@ -225,8 +232,27 @@ function collectMemberStops(
       });
       continue;
     }
-    // 紧凑格式里成员没有 role / 坐标，只有原始响应才认得出「这是站点」
-    if (tuple) continue;
+    // 紧凑格式：['n', ref, [lon, lat]]（微度整数）带上了沿途站点坐标；其它元组没有 role / 坐标
+    if (tuple) {
+      const arr = (m as CompactMemberTuple)[2];
+      if (mtype === 'n' && Array.isArray(arr) && arr.length >= 2) {
+        const lon = arr[0] / 1e5;
+        const lat = arr[1] / 1e5;
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          seen.add(stopKey);
+          out.push({
+            key: stopKey,
+            name: '',
+            lat,
+            lon,
+            dist: Math.round(haversine(center.lat, center.lon, lat, lon)),
+            inRadius: false,
+            named: false,
+          });
+        }
+      }
+      continue;
+    }
     const role = String(obj.role || '');
     if (!/^(stop|platform)/.test(role)) continue;
     let lat: number | null = null;

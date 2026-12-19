@@ -2033,3 +2033,35 @@ dialog.dlg[open] {
 .dlg-spacer {
   flex: 1;
 }
+
+/* 数据源设置：本机数据区 */
+.dlg-sep {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--line);
+}
+
+.dlg-local {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dlg-local-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.dlg-btn-sm {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.dlg-btn-sm:disabled {
+  opacity: 0.55;
+}

@@ -308,6 +308,11 @@ export interface AmapQueryOptions {
   signal?: AbortSignal;
   force?: boolean;
   onProgress?: (p: AmapQueryProgress) => void;
+  /**
+   * 渐进结果：站点拉取完成后先回调一次（只有站点），之后每拿到一条线路的几何与站序
+   * 就回调一次当前已拿到的全部结果，页面可以边到边画，不必等全部线路串行查完。
+   */
+  onPartial?: (raw: RawData, info: { done: number; total: number; cityName: string }) => void;
 }
 
 export interface AmapQueryResult {
@@ -672,6 +677,7 @@ export async function queryAmapRaw({
   signal,
   force = false,
   onProgress,
+  onPartial,
 }: AmapQueryOptions): Promise<AmapQueryResult> {
   const started = performance.now();
   emitProgress(onProgress, '获取高德公交站…', true);
@@ -691,6 +697,11 @@ export async function queryAmapRaw({
   for (const s of stops) for (const lineKey of s.lines) freq.set(lineKey, (freq.get(lineKey) || 0) + 1);
   lineNames.sort((a, b) => (freq.get(b) || 0) - (freq.get(a) || 0));
 
+  // 站点先上屏：高德线路几何要逐条串行拉，等待期间至少能看到附近站点
+  if (onPartial && lineNames.length) {
+    onPartial(buildAmapRaw(stops, []), { done: 0, total: lineNames.length, cityName });
+  }
+
   const routes: AmapRoute[] = [];
   let firstLineError: unknown = null;
   let lineErrors = 0;
@@ -700,6 +711,9 @@ export async function queryAmapRaw({
     try {
       const got = await fetchLineRoutes(cityName, lineKey, signal, force);
       routes.push(...got);
+      if (onPartial && got.length) {
+        onPartial(buildAmapRaw(stops, routes), { done: i + 1, total: lineNames.length, cityName });
+      }
     } catch (err) {
       if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
         throw new DOMException('Aborted', 'AbortError');

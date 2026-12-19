@@ -20,7 +20,7 @@ import {
   R_DEFAULT,
   SLIDER_STEPS,
 } from './radius.ts';
-import { cacheGet, cacheSet, cityGet, citySet } from './cache.ts';
+import { cacheGet, cacheSet, cityGet, citySet, clearLocalCaches } from './cache.ts';
 import type { CityCacheEntry, CityCacheValue, PointCacheEntry } from './cache.ts';
 import { createMapView, BASEMAP_ICONS } from './mapview.ts';
 import type { HoverHit, MapViewAPI } from './mapview.ts';
@@ -179,6 +179,8 @@ const els = {
   btnAmapSave: byId<HTMLButtonElement>('btn-amap-save'),
   btnSettingsClose: byId<HTMLButtonElement>('btn-settings-close'),
   btnSettingsCancel: byId<HTMLButtonElement>('btn-settings-cancel'),
+  btnCacheClear: byId<HTMLButtonElement>('btn-cache-clear'),
+  storageUsage: byId<HTMLElement>('storage-usage'),
 };
 
 /* ---------------- 类型 ---------------- */
@@ -207,6 +209,8 @@ interface AreaRecord {
   raw: RawData;
   source: SourceInfo;
   model: Model;
+  /** 高德渐进结果：线路还没拉全，下一次 reconcile 会继续补齐 */
+  partial?: boolean;
 }
 
 interface LoadingState {
@@ -245,7 +249,7 @@ interface AppState {
   stopInfoByKey: Map<string, StopInfo>;
   source: SourceInfo | null;
   loading: LoadingState | null;
-  error: { message: string; kind: 'city' | 'point' } | null;
+  error: { message: string; kind: 'city' | 'point'; offline?: boolean } | null;
   hint: string;
   selectedLine: string | null;
   selectedStop: string | null;
@@ -635,6 +639,10 @@ function demoCovers(lat: number, lon: number, radius: number): boolean {
   );
 }
 
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
 /** 取消进行中的区域加载（切换选择 / 换初始点 / 点取消时调用） */
 function abortLive(): void {
   loadSeq++;
@@ -647,7 +655,12 @@ function abortLive(): void {
 }
 
 /** 把 raw 数据按某个区域圆心/半径构建成可显示模型（附带配色与偏移） */
-function makeRecord(anchor: { key: string; center: LatLon; radius: number }, raw: RawData, source: SourceInfo): AreaRecord {
+function makeRecord(
+  anchor: { key: string; center: LatLon; radius: number },
+  raw: RawData,
+  source: SourceInfo,
+  { lockColors = true, partial = false }: { lockColors?: boolean; partial?: boolean } = {},
+): AreaRecord {
   const model = buildModel(raw, {
     lat: anchor.center.lat,
     lon: anchor.center.lon,
@@ -662,7 +675,7 @@ function makeRecord(anchor: { key: string; center: LatLon; radius: number }, raw
   for (const line of model.lines) {
     // 同一条线路在多个区域出现时保持同一个颜色
     line.color = state.lineColors.get(line.key) || colors.get(line.key) || '#64748b';
-    state.lineColors.set(line.key, line.color);
+    if (lockColors) state.lineColors.set(line.key, line.color);
     // 同名的双向站台只算一个“站”用于列表展示与计数（地图上仍画全部站台）
     const seen = new Set<string>();
     const keys: string[] = [];
@@ -675,7 +688,7 @@ function makeRecord(anchor: { key: string; center: LatLon; radius: number }, raw
     line.displayStopKeys = keys;
   }
   assignOffsets(model.lines, anchor.center);
-  return { key: anchor.key, center: { ...anchor.center }, radius: anchor.radius, raw, source, model };
+  return { key: anchor.key, center: { ...anchor.center }, radius: anchor.radius, raw, source, model, partial };
 }
 
 function anchorFor(center: LatLon, radius: number): { key: string; center: LatLon; radius: number } {
@@ -800,6 +813,20 @@ async function loadArea(
   }
   if (seq !== loadSeq) return;
 
+  // 本机没有可用数据又处于离线：立刻说明，不白等 Overpass / 高德超时
+  if (isOffline()) {
+    loadingKey = null;
+    state.error = {
+      kind: city ? 'city' : 'point',
+      offline: true,
+      message: city
+        ? `${city.label} 的全市公交数据还没有下载到本机。联网后再试，或先看内置示例。`
+        : '这个区域的公交数据还没有缓存到本机。联网后再试，或先看内置示例。',
+    };
+    renderAll();
+    return;
+  }
+
   // 2) 实时查询：城市范围用全市查询，否则按点查询
   const loading = startLoading(city ? 'city' : 'point', city?.id ?? null, key);
   renderAll();
@@ -909,6 +936,23 @@ async function loadArea(
               loading.mirror = p.text;
               loading.attempt = p.attempt ?? 1;
               renderNotice();
+            },
+            // 渐进上屏：站点先显示，之后每拿到一条线路就合并重绘，不等 30 多条串行查完
+            onPartial: (partialRaw, info) => {
+              if (seq !== loadSeq) return;
+              const partialSource: SourceInfo = {
+                kind: 'amap',
+                label: info.cityName || '高德地图',
+                cityName: info.cityName,
+                mirror: '高德地图',
+                capturedAt: Date.now(),
+              };
+              // 渐进帧不锁线路颜色：最终结果会按完整线路集合重新配色
+              state.areaStore.set(
+                key,
+                makeRecord(anchor, partialRaw, partialSource, { lockColors: false, partial: true }),
+              );
+              reconcile();
             },
           });
           if (seq !== loadSeq) return;
@@ -1139,7 +1183,11 @@ function reconcile({
   mapView.setSelection({ lineKeys: sd.lines, stopKeys: sd.stops });
   mapView.setCandidates(sd.cand);
 
-  const missing = anchors.filter((a) => !state.areaStore.has(a.key));
+  // 还没有记录、或只有高德渐进结果的区域都算缺失，需要（继续）加载
+  const missing = anchors.filter((a) => {
+    const rec = state.areaStore.get(a.key);
+    return !rec || !!rec.partial;
+  });
   if (missing.length && !loadingKey) {
     loadArea(missing[missing.length - 1], { force });
   }
@@ -1506,11 +1554,12 @@ function renderNotice(): void {
   if (error) {
     const demo = getDemo();
     const keyIssue =
+      !error.offline &&
       amapCovers(state.center.lat, state.center.lon) &&
       (!hasAmapKey() || /高德|key/i.test(error.message));
     els.notice.className = 'notice error';
     els.notice.replaceChildren(
-      h('b', {}, error.kind === 'city' ? '城市数据下载失败' : '实时查询没有成功'),
+      h('b', {}, error.offline ? '当前处于离线状态' : error.kind === 'city' ? '城市数据下载失败' : '实时查询没有成功'),
       h('p', { title: error.message }, error.message),
       h(
         'div',
@@ -2138,6 +2187,54 @@ function renderAmapKeyStatus(): void {
   renderSettingsButton();
 }
 
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+async function refreshStorageUsage(): Promise<void> {
+  const el = els.storageUsage;
+  try {
+    if (!navigator.storage?.estimate) {
+      el.textContent = '此浏览器不支持读取缓存占用；已下载的城市 / 区域数据会保存在本机。';
+      return;
+    }
+    const est = await navigator.storage.estimate();
+    if (typeof est.usage !== 'number') {
+      el.textContent = '暂时读不到缓存占用；已下载的城市 / 区域数据会保存在本机。';
+      return;
+    }
+    let persisted = false;
+    try {
+      persisted = (await navigator.storage.persisted?.()) || false;
+    } catch {
+      persisted = false;
+    }
+    el.textContent =
+      `本机已用约 ${formatBytes(est.usage)}${est.quota ? `（配额约 ${formatBytes(est.quota)}）` : ''}` +
+      `${persisted ? ' · 已开启持久化存储' : ''}。包含已下载的城市 / 区域公交数据、地图瓦片与离线外壳；清除缓存不会删掉高德 Key。`;
+  } catch {
+    el.textContent = '读取本机缓存占用失败。';
+  }
+}
+
+let clearArmed = false;
+let clearArmedTimer = 0;
+
+function resetClearArmed(): void {
+  if (!clearArmed) return;
+  clearArmed = false;
+  window.clearTimeout(clearArmedTimer);
+  els.btnCacheClear.textContent = '清除缓存';
+}
+
 function openSettings(): void {
   if (els.dlgSettings.open) return;
   els.inpAmapKey.value = amapKey();
@@ -2145,6 +2242,9 @@ function openSettings(): void {
   els.btnKeyEye.textContent = '显示';
   els.btnKeyEye.setAttribute('aria-pressed', 'false');
   renderAmapKeyStatus();
+  resetClearArmed();
+  els.storageUsage.textContent = '正在读取本机缓存占用…';
+  void refreshStorageUsage();
   els.dlgSettings.showModal();
   requestAnimationFrame(() => {
     els.inpAmapKey.focus();
@@ -2153,6 +2253,7 @@ function openSettings(): void {
 }
 
 function closeSettings(): void {
+  resetClearArmed();
   if (els.dlgSettings.open) els.dlgSettings.close();
 }
 
@@ -2249,9 +2350,47 @@ function bindEvents(): void {
     els.btnKeyEye.setAttribute('aria-pressed', String(show));
     els.inpAmapKey.focus();
   });
+  els.btnCacheClear.addEventListener('click', async () => {
+    if (!clearArmed) {
+      clearArmed = true;
+      els.btnCacheClear.textContent = '再点一次清空';
+      window.clearTimeout(clearArmedTimer);
+      clearArmedTimer = window.setTimeout(resetClearArmed, 4000);
+      toast('清除后需联网重新下载已缓存的城市 / 区域数据（高德 Key 与当前画面保留）', 'info', 3800);
+      return;
+    }
+    resetClearArmed();
+    els.btnCacheClear.disabled = true;
+    const ok = await clearLocalCaches();
+    els.btnCacheClear.disabled = false;
+    toast(
+      ok ? '已清除本机缓存；当前画面保留，刷新页面后会回到内置示例' : '清除缓存时遇到问题，请关闭其他标签页后重试',
+      ok ? 'info' : 'error',
+      4600,
+    );
+    void refreshStorageUsage();
+  });
+
   // 点弹窗外的遮罩关闭
   els.dlgSettings.addEventListener('click', (e) => {
     if (e.target === els.dlgSettings) closeSettings();
+  });
+
+  window.addEventListener('offline', () => {
+    if (state.loading) {
+      abortLive();
+      state.hint = '网络已断开，已取消这次查询。恢复联网后可重试。';
+      renderAll();
+    }
+    toast('网络已断开：可继续查看本机已缓存的城市与内置示例', 'info', 4200);
+  });
+  window.addEventListener('online', () => {
+    if (state.error?.offline && !state.loading) {
+      toast('网络已恢复，正在重新查询当前范围…', 'info', 3200);
+      retryQuery();
+    } else {
+      toast('网络已恢复', 'info', 2600);
+    }
   });
 
   // 滑块：拖动时实时改半径圆与读数，停下后再刷新数据

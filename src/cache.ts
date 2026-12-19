@@ -82,8 +82,24 @@ async function putRecord(store: string, key: string, value: object): Promise<voi
     const tx = db.transaction(store, 'readwrite');
     tx.objectStore(store).put({ ...value, t: Date.now() }, key);
     await txDone(tx);
+    requestPersistentStorage();
   } finally {
     db.close();
+  }
+}
+
+let persistRequested = false;
+
+/** 首次成功写入后申请持久化存储，降低移动端被系统回收 IndexedDB / 缓存的概率（失败忽略） */
+function requestPersistentStorage(): void {
+  if (persistRequested) return;
+  persistRequested = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      void navigator.storage.persist().catch(() => {});
+    }
+  } catch {
+    /* 不支持或隐私模式：忽略 */
   }
 }
 
@@ -128,4 +144,34 @@ export async function citySet(cityId: string, value: CityCacheValue): Promise<bo
   } catch {
     return false;
   }
+}
+
+/**
+ * 清除本机缓存数据：IndexedDB（按点查询 / 城市数据）与本应用的运行时缓存（瓦片、同源资源）。
+ * 不会动 Workbox 预缓存（离线外壳）、也不会清除高德 Key 与偏好设置。
+ * 返回是否全部成功（目前所有失败都静默兜底，仅在接口不可用时返回 false）。
+ */
+export async function clearLocalCaches(): Promise<boolean> {
+  let ok = true;
+  try {
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase(DB_NAME);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    });
+  } catch {
+    ok = false;
+  }
+  try {
+    if (typeof caches !== 'undefined') {
+      const keys = await caches.keys();
+      const mine = keys.filter((k) => k.startsWith('nearby-bus-'));
+      const results = await Promise.all(mine.map((k) => caches.delete(k).catch(() => false)));
+      if (mine.length && results.some((r) => !r)) ok = false;
+    }
+  } catch {
+    ok = false;
+  }
+  return ok;
 }

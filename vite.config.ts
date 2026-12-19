@@ -15,6 +15,8 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: false,
+      // 清单图标已由 workbox.globPatterns 的 png 覆盖，manifest.webmanifest 由插件自动加入预缓存，避免重复条目
+      includeManifestIcons: false,
       manifest: {
         id: './',
         name: '附近公交线网',
@@ -38,7 +40,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,webmanifest,png,svg,json}'],
+        globPatterns: ['**/*.{js,css,html,png,svg}'],
         maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
         navigateFallback: 'index.html',
         runtimeCaching: [
@@ -66,6 +68,17 @@ export default defineConfig({
   ],
   build: {
     target: 'es2022',
-    sourcemap: true,
+    // MapLibre 单独成块约 1.1 MB，属于预期体积，避免每次构建都刷大块警告
+    chunkSizeWarningLimit: 1200,
+    // 线上不发布 sourcemap（产物更小、不暴露源码映射）；本地调试用 dev server 自带映射
+    sourcemap: false,
+    rolldownOptions: {
+      output: {
+        // MapLibre 单独成块：业务代码小改只换入口块，大体积的底图库长期命中浏览器缓存
+        codeSplitting: {
+          groups: [{ name: 'maplibre', test: /[\\/]vendor[\\/]maplibre-gl\.mjs$/ }],
+        },
+      },
+    },
   },
 });

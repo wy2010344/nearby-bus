@@ -15,7 +15,7 @@
 ```bash
 npm install                    # 安装开发依赖（typescript + vite + vite-plugin-pwa）
 npm run dev                    # Vite 开发服务器：http://localhost:5174/（本地不注册 Service Worker）
-npm run build                  # 生产构建：dist/（带 sourcemap、manifest.webmanifest、sw.js）
+npm run build                  # 生产构建：dist/（不含 sourcemap；MapLibre 单独成块，manifest 与 sw.js 自动生成）
 npm start                      # 预览生产构建：vite preview，http://localhost:5174/
 npm run watch                  # 监听源码改动自动重建
 npm run typecheck              # tsc --noEmit 类型检查
@@ -32,6 +32,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 - 弹窗里带状态提示（已保存 / 未配置，已保存时只显示首尾 4 位）、显示/隐藏切换，以及高德开放平台控制台链接。
 - 没有配置 key 时，如果当前位置 OSM 没有线路或查询失败，空状态和错误提示里会出现「配置高德 Key」按钮，保存后自动重新查询当前范围。
 - 纯静态前端无法对浏览器里的 key 做绝对保密：部署到公网时请在高德控制台限制域名 / IP 白名单，或改走自建代理。
+- 高德线路要逐条串行查（受 QPS 限制），30 多条线可能要几十秒：**站点拉完就先显示**，之后每拿到一条线路的几何与全程站序就立即合并重绘，不必等全部线路返回；取消后已到线路保留，重试会命中 7 天线路缓存快速补齐。
 
 打开后先显示内置的昆明 · 南屏街快照（`public/data/demo-data.js`），不联网也能看；随即自动请求浏览器定位，拿到位置就切到「你所在位置 + 上次选的半径」，没拿到则保留示例并提示可以改用「地图选点」。
 
@@ -46,10 +47,12 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 - **移动端适配**：按钮 44px、数字输入 42px（字号 16px 避免 iOS 聚焦放大）、滑块拇指 20px、列表行 ≥ 48px、地图控件 42px；适配刘海/底部安全区（`env(safe-area-inset-*)`）、`100dvh` 动态视口、禁用双击缩放延迟与下拉刷新；触屏隐藏跟随鼠标的悬停提示，点按直接选中。
 - **可收起的底部面板**：窄屏下点面板顶部的「收起看地图」会缩成底部小胶囊（显示当前 `N 站 · N 线 · 半径` 或已选线路/站点摘要），整张地图不再被遮挡，点「展开面板」恢复；收起偏好存在 `localStorage`，下次打开保持。地图上点线路/站点后自动收起看高亮，进入「地图选点」也自动收起以便点整张地图（取消选点会恢复）；展开时会重新框选当前半径到可见区域。
 - **离线能力**（vite-plugin-pwa / Workbox 生成的 `sw.js`，配置在 `vite.config.ts`）：
-  - 安装时预缓存应用外壳（HTML/CSS/JS/MapLibre/示例数据/图标，约 2.4 MB），断网也能打开并查看内置示例。
+  - 安装时预缓存应用外壳（HTML/CSS/JS/MapLibre/示例数据/图标，约 1.8 MB；无重复条目），断网也能打开并查看内置示例。
   - 页面导航走预缓存的应用外壳（离线可打开）；同源静态资源「缓存优先 + 后台静默更新」，新版本由 Workbox 自动替换缓存。
   - 底图样式、瓦片、字体等跨域 GET 进入运行时缓存（上限 260 条，约 15–30 MB），去过的地方断网也能显示底图。
   - 已下载的城市数据本来就在 IndexedDB 里，离线时切换半径 / 选点仍可本地筛选；只有首次下载或手动「更新数据」需要联网。Overpass 是 POST 请求，不经过 Service Worker 缓存。
+  - **离线态**：断网时若当前位置没有本机缓存，不空等 Overpass / 高德超时，直接提示当前离线并引导看示例；查询中途断网会取消并提示，恢复联网后自动重查当前范围。
+  - **存储管理**：首次写入成功后申请 `navigator.storage.persist()` 降低被系统回收的概率；设置弹窗里能看到本机缓存占用（`storage.estimate()`），并可两步确认「清除缓存」（清掉 IndexedDB 公交数据与本机瓦片缓存，保留离线外壳、高德 Key 与当前画面，刷新后回到内置示例）。
   - 发版更新：由 Workbox 自动生成 precache manifest 与缓存版本；`registerType: 'autoUpdate'`，新版本激活后自动清理旧缓存并刷新页面，无需手动维护 `VERSION`。
 
 > 注意：首次访问时 Service Worker 在页面加载后才接管，所以「第一次打开就立刻断网刷新」尚无缓存；再联网刷新一次即可完全离线。手机真机定位需要 HTTPS，桌面 `localhost` 可直接用。
@@ -131,7 +134,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 
 ```
 index.html              页面骨架（含 manifest / iOS 元信息 / 安装按钮 / 主题按钮，入口 /src/main.ts）
-vite.config.ts          Vite 配置 + vite-plugin-pwa：manifest 与 Workbox 缓存策略（应用外壳预缓存、页面 NetworkFirst、同源资源 SWR、瓦片 CacheFirst 260 条）
+vite.config.ts          Vite 配置 + vite-plugin-pwa：manifest 与 Workbox 缓存策略（应用外壳预缓存 12 项且去重、同源资源 SWR、瓦片 CacheFirst 260 条）；生产关闭 sourcemap，MapLibre 拆为独立 chunk
 tsconfig.json           TypeScript 配置（strict、ES2022、允许 .ts 导入扩展名、仅可擦除语法）
 styles.css              样式（深色玻璃面板 + 移动端底部抽屉 + 安全区适配 + 昼夜双主题变量）
 public/                 无需打包的静态资源，原样复制到 dist/
@@ -139,8 +142,7 @@ public/                 无需打包的静态资源，原样复制到 dist/
   icons/                192 / 512 / maskable 512 / apple-touch-icon 图标
   vendor/               MapLibre GL JS v6 的 worker / css（主 mjs 与类型声明仍在根 vendor/）
   data/
-    demo-raw.json       内置示例原始 Overpass 响应（昆明 · 南屏街 500 m）
-    demo-data.js        同上的 JS 包装，供 <script> 直接加载
+    demo-data.js        内置示例（昆明 · 南屏街 500 m，紧凑编码约 287 KB），供 <script defer> 直接加载
 vendor/                 本地打包的 MapLibre GL JS v6 主模块与类型声明
 src/
   types.ts              共享类型：原始数据、站点/线路/模型、选择栈与场景
@@ -157,10 +159,11 @@ src/
   overpass.ts           Overpass 查询构造（含沿途站点扩展查询与降级）、镜像重试、按点查询与全市查询
   amap.ts               高德地图回退：GCJ-02↔WGS-84 纠偏、周边公交站 POI、线路几何/全程站序解析、线路名匹配、同构 RawData 组装、限流退避
   cities.ts             6 个城市的城区 bbox 与查找
-  cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）
+  cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）；申请持久化存储、清除本机缓存
 scripts/
-  fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → public/data/demo-raw.json / demo-data.js
+  fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → scripts/fixtures/demo-raw.json / public/data/demo-data.js
   test-model.mjs        纯逻辑测试（node scripts/test-model.mjs 或 npm test）
+  fixtures/demo-raw.json  内置示例的原始 Overpass 响应（仅单测读取，不打进站点产物）
 docs/                   界面截图
 ```
 

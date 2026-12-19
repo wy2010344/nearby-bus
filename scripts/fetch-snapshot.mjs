@@ -7,14 +7,14 @@
  *   node scripts/fetch-snapshot.mjs 25.0365 102.7130 500 "昆明 · 南屏街"
  *
  * 输出：
- *   public/data/demo-raw.json     原始 Overpass 响应
- *   public/data/demo-data.js      window.__NEARBY_BUS_DEMO__ = { meta, raw }
+ *   scripts/fixtures/demo-raw.json  原始 Overpass 响应（测试用，不进站点产物）
+ *   public/data/demo-data.js        window.__NEARBY_BUS_DEMO__ = { meta, raw }（raw 做紧凑编码，约省 6 成体积）
  */
 import { writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { queryOverpass } from '../src/overpass.ts';
-import { buildModel, buildConflictGraph } from '../src/transit.ts';
+import { buildModel, buildConflictGraph, compactRaw } from '../src/transit.ts';
 import { assignColors } from '../src/colors.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -46,9 +46,9 @@ const colors = assignColors(
   buildConflictGraph(model.lines),
 );
 
-const rawPath = resolve(root, 'public/data/demo-raw.json');
+const rawPath = resolve(root, 'scripts/fixtures/demo-raw.json');
 const jsPath = resolve(root, 'public/data/demo-data.js');
-await mkdir(resolve(root, 'data'), { recursive: true });
+await mkdir(dirname(rawPath), { recursive: true });
 await writeFile(rawPath, JSON.stringify(raw));
 
 const meta = {
@@ -64,7 +64,7 @@ const meta = {
 await writeFile(
   jsPath,
   `/* 自动生成：node scripts/fetch-snapshot.mjs ${lat} ${lon} ${radius} ${label} */\n` +
-    `window.__NEARBY_BUS_DEMO__ = ${JSON.stringify({ meta, raw })};\n`,
+    `window.__NEARBY_BUS_DEMO__ = ${JSON.stringify({ meta, raw: compactRaw(raw) })};\n`,
 );
 
 console.log('[snapshot] 统计:', model.stats);

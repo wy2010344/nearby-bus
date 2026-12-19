@@ -36,7 +36,7 @@ import {
 } from '../src/theme.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const raw = JSON.parse(await readFile(resolve(root, 'public/data/demo-raw.json'), 'utf8'));
+const raw = JSON.parse(await readFile(resolve(root, 'scripts/fixtures/demo-raw.json'), 'utf8'));
 const center = { lat: 25.0365, lon: 102.713, radius: 500 };
 
 let failures = 0;
@@ -458,6 +458,26 @@ check(new Set(model.lines.map((l) => l.offset.join(','))).size >= 8, '偏移位�
       m2.stats.segmentCount === model.stats.segmentCount &&
       m2.stats.pointCount === model.stats.pointCount,
     '紧凑数据统计一致',
+  );
+  check(
+    m2.lines.every((l, i) =>
+      l.dirs.every((d, j) => {
+        const o = model.lines[i].dirs[j];
+        return (
+          d.allStops.length === o.allStops.length &&
+          d.allStops.every((s, k) => {
+            const t = o.allStops[k];
+            return (
+              s.key === t.key &&
+              s.inRadius === t.inRadius &&
+              Math.abs(s.lat - t.lat) < 2e-5 &&
+              Math.abs(s.lon - t.lon) < 2e-5
+            );
+          })
+        );
+      }),
+    ),
+    '紧凑数据保留半径外的沿途站点（成员自带坐标一并保留）',
   );
   check(JSON.stringify(compactRaw(packed)) === JSON.stringify(packed), '紧凑化是幂等的');
   const sum = summarizeRaw(packed);

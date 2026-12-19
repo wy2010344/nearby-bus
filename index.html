@@ -123,6 +123,14 @@
         <div id="amap-key-status" class="dlg-status" role="status"></div>
         <p class="dlg-hint">在高德开放平台创建 Key 时，服务平台请选「Web 服务」，建议再设置域名或 IP 白名单。清空后保存（或点「清除」）即可移除本机保存的 Key；换设备或清除站点数据后需要重新填写。</p>
         <a class="dlg-link" href="https://console.amap.com/dev/key/app" target="_blank" rel="noreferrer">打开高德开放平台控制台 ↗</a>
+        <div class="dlg-sep" role="separator"></div>
+        <div class="dlg-local">
+          <div class="dlg-local-head">
+            <span class="field-label">本机数据</span>
+            <button id="btn-cache-clear" class="btn dlg-btn-sm" type="button">清除缓存</button>
+          </div>
+          <p id="storage-usage" class="dlg-hint">正在读取本机缓存占用…</p>
+        </div>
       </div>
       <div class="dlg-foot">
         <button id="btn-amap-clear" class="btn dlg-danger" type="button">清除</button>
@@ -136,7 +144,7 @@
   <div id="tip" class="tip" hidden></div>
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <script src="/data/demo-data.js"></script>
+  <script src="/data/demo-data.js" defer></script>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
