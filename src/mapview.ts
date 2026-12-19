@@ -9,6 +9,11 @@
  */
 import * as maplibregl from '../vendor/maplibre-gl.mjs';
 import { bundleModel } from './bundling.ts';
+
+// Vite 打包后 MapLibre 的 import.meta.url 指向 bundle 文件，自动推导的 worker 相对路径会失效；
+// 这里显式指向 public/ 下原样复制的 worker 文件（base 为相对路径，适配 Pages 子目录）。
+maplibregl.setWorkerUrl(new URL(`${import.meta.env.BASE_URL}vendor/maplibre-gl-worker.mjs`, location.href).href);
+
 import { adaptColorForTheme } from './colors.ts';
 import type { AlongStop, Line, LonLat, Model, Scene, Stop, StopInfo } from './types.ts';
 

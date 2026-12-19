@@ -36,13 +36,8 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      - name: Build bundle
+      - name: Build site (Vite + PWA)
         run: npm run build
-
-      - name: Assemble static site
-        run: |
-          mkdir -p _site
-          cp -r index.html styles.css sw.js manifest.webmanifest dist vendor data icons _site/
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -50,7 +45,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: dist
 
   deploy:
     needs: build

@@ -1,7 +1,8 @@
 /**
- * PWA：注册 Service Worker（离线外壳 + 瓦片缓存），并接管“安装到桌面”入口。
- * 任何一步失败都静默降级，不影响页面正常使用。
+ * PWA：注册由 vite-plugin-pwa / Workbox 生成的 Service Worker（离线外壳 + 瓦片缓存），
+ * 并接管“安装到桌面”入口。任何一步失败都静默降级，不影响页面正常使用。
  */
+import { registerSW } from 'virtual:pwa-register';
 
 interface InstallPromptEvent extends Event {
   prompt(): void;
@@ -64,7 +65,7 @@ export function initPWA({ installTip }: { installTip?: (msg: string) => void } =
   });
 
   // 本地开发（localhost / 127.0.0.1）不注册 Service Worker：
-  // 顺便把之前装上的旧 SW 与缓存清掉，避免开发时反复看到旧版 JS / CSS。
+  // 顺便把之前装上的旧 SW 与缓存（含手写的 v17 版本）清掉，避免开发时读到旧文件。
   if (isLocalDevHost()) {
     navigator.serviceWorker
       ?.getRegistrations?.()
@@ -75,7 +76,7 @@ export function initPWA({ installTip }: { installTip?: (msg: string) => void } =
         .keys()
         .then((keys) =>
           Promise.all(
-            keys.filter((k) => k.startsWith('nearby-bus-')).map((k) => caches.delete(k).catch(() => false)),
+            keys.filter((k) => k.startsWith('nearby-bus-') || k.startsWith('workbox-')).map((k) => caches.delete(k).catch(() => false)),
           ),
         )
         .catch(() => {});
@@ -86,11 +87,9 @@ export function initPWA({ installTip }: { installTip?: (msg: string) => void } =
   if (!('serviceWorker' in navigator)) return;
   if (!/^https?:$/.test(location.protocol)) return; // file:// 不支持 Service Worker
 
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
-      /* 被禁用或环境不支持：静默降级 */
-    });
-  });
+  // Workbox 生成的 SW 由插件提供注册模块；autoUpdate 会在新版本激活后自动清理旧缓存。
+  // 本地开发已在上面 return，不会注册，也不会因缺少 sw.js 报错。
+  registerSW({ immediate: true });
 }
 
 /** 本地开发主机：不启用 PWA 缓存 */

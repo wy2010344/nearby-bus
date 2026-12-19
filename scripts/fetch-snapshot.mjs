@@ -7,8 +7,8 @@
  *   node scripts/fetch-snapshot.mjs 25.0365 102.7130 500 "昆明 · 南屏街"
  *
  * 输出：
- *   data/demo-raw.json     原始 Overpass 响应
- *   data/demo-data.js      window.__NEARBY_BUS_DEMO__ = { meta, raw }
+ *   public/data/demo-raw.json     原始 Overpass 响应
+ *   public/data/demo-data.js      window.__NEARBY_BUS_DEMO__ = { meta, raw }
  */
 import { writeFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -46,8 +46,8 @@ const colors = assignColors(
   buildConflictGraph(model.lines),
 );
 
-const rawPath = resolve(root, 'data/demo-raw.json');
-const jsPath = resolve(root, 'data/demo-data.js');
+const rawPath = resolve(root, 'public/data/demo-raw.json');
+const jsPath = resolve(root, 'public/data/demo-data.js');
 await mkdir(resolve(root, 'data'), { recursive: true });
 await writeFile(rawPath, JSON.stringify(raw));
 

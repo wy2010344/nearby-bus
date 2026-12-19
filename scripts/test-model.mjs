@@ -36,7 +36,7 @@ import {
 } from '../src/theme.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const raw = JSON.parse(await readFile(resolve(root, 'data/demo-raw.json'), 'utf8'));
+const raw = JSON.parse(await readFile(resolve(root, 'public/data/demo-raw.json'), 'utf8'));
 const center = { lat: 25.0365, lon: 102.713, radius: 500 };
 
 let failures = 0;

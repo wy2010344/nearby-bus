@@ -2,7 +2,7 @@
 
 定位或在地图上选点，看清指定半径内所有公交站、经过的线路及走向，每条线路用不重复的颜色并排叠在真实地图上。
 
-前端用 TypeScript 编写（严格模式，`tsc --noEmit` 做类型检查），由 esbuild 打包成单个 ESM 文件 `dist/app.js` 供浏览器加载；运行时无框架、无额外依赖，底图用本地打包的 MapLibre GL JS。数据默认来自 OpenStreetMap 的 Overpass API；当某地 OSM 没有线路数据（或 Overpass 失败）时，可自动回退到**高德地图 Web 服务**（需配置 `AMAP_KEY`，见下文）。
+前端用 TypeScript 编写（严格模式，`tsc --noEmit` 做类型检查），由 **Vite** 构建；PWA 用 **vite-plugin-pwa（Workbox）** 生成 Service Worker 与 precache manifest，不再手写缓存清单。运行时无 UI 框架，底图用本地打包的 MapLibre GL JS。数据默认来自 OpenStreetMap 的 Overpass API；当某地 OSM 没有线路数据（或 Overpass 失败）时，可自动回退到**高德地图 Web 服务**（需配置 `AMAP_KEY`，见下文）。
 
 | 白天主题 | 夜间主题 |
 | --- | --- |
@@ -13,11 +13,11 @@
 ## 运行
 
 ```bash
-npm install                    # 安装开发依赖（typescript + esbuild，仅构建/类型检查用）
-npm start                      # 先打包再启动，默认 http://localhost:5173/
-npm run dev                    # 同上
-npm run build                  # 只打包 src/main.ts → dist/app.js（带 sourcemap）
-npm run watch                  # 监听 src/ 改动自动重建（另开终端跑 node scripts/serve.mjs）
+npm install                    # 安装开发依赖（typescript + vite + vite-plugin-pwa）
+npm run dev                    # Vite 开发服务器：http://localhost:5174/（本地不注册 Service Worker）
+npm run build                  # 生产构建：dist/（带 sourcemap、manifest.webmanifest、sw.js）
+npm start                      # 预览生产构建：vite preview，http://localhost:5174/
+npm run watch                  # 监听源码改动自动重建
 npm run typecheck              # tsc --noEmit 类型检查
 npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需 Node 22+）
 ```
@@ -33,7 +33,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 - 没有配置 key 时，如果当前位置 OSM 没有线路或查询失败，空状态和错误提示里会出现「配置高德 Key」按钮，保存后自动重新查询当前范围。
 - 纯静态前端无法对浏览器里的 key 做绝对保密：部署到公网时请在高德控制台限制域名 / IP 白名单，或改走自建代理。
 
-打开后先显示内置的昆明 · 南屏街快照（`data/demo-data.js`），不联网也能看；随即自动请求浏览器定位，拿到位置就切到「你所在位置 + 上次选的半径」，没拿到则保留示例并提示可以改用「地图选点」。
+打开后先显示内置的昆明 · 南屏街快照（`public/data/demo-data.js`），不联网也能看；随即自动请求浏览器定位，拿到位置就切到「你所在位置 + 上次选的半径」，没拿到则保留示例并提示可以改用「地图选点」。
 
 ## 移动端与 PWA
 
@@ -45,12 +45,12 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 - **安装条件**：需要 HTTPS 或 `localhost`（浏览器对 Service Worker、定位都要求安全上下文；手机通过局域网 `http://192.168.x.x` 访问时两者不可用，需部署到 HTTPS 或做端口转发/隧道）。
 - **移动端适配**：按钮 44px、数字输入 42px（字号 16px 避免 iOS 聚焦放大）、滑块拇指 20px、列表行 ≥ 48px、地图控件 42px；适配刘海/底部安全区（`env(safe-area-inset-*)`）、`100dvh` 动态视口、禁用双击缩放延迟与下拉刷新；触屏隐藏跟随鼠标的悬停提示，点按直接选中。
 - **可收起的底部面板**：窄屏下点面板顶部的「收起看地图」会缩成底部小胶囊（显示当前 `N 站 · N 线 · 半径` 或已选线路/站点摘要），整张地图不再被遮挡，点「展开面板」恢复；收起偏好存在 `localStorage`，下次打开保持。地图上点线路/站点后自动收起看高亮，进入「地图选点」也自动收起以便点整张地图（取消选点会恢复）；展开时会重新框选当前半径到可见区域。
-- **离线能力**（`sw.ts`）：
+- **离线能力**（vite-plugin-pwa / Workbox 生成的 `sw.js`，配置在 `vite.config.ts`）：
   - 安装时预缓存应用外壳（HTML/CSS/JS/MapLibre/示例数据/图标，约 2.4 MB），断网也能打开并查看内置示例。
-  - 页面导航「联网优先、离线回退缓存」，同源静态资源「缓存优先 + 后台静默更新」，联网时总能拿到新版本。
+  - 页面导航走预缓存的应用外壳（离线可打开）；同源静态资源「缓存优先 + 后台静默更新」，新版本由 Workbox 自动替换缓存。
   - 底图样式、瓦片、字体等跨域 GET 进入运行时缓存（上限 260 条，约 15–30 MB），去过的地方断网也能显示底图。
   - 已下载的城市数据本来就在 IndexedDB 里，离线时切换半径 / 选点仍可本地筛选；只有首次下载或手动「更新数据」需要联网。Overpass 是 POST 请求，不经过 Service Worker 缓存。
-  - 发版更新：改动较大时把 `sw.ts` 里的 `VERSION` 加一，旧缓存会在激活时自动清理。
+  - 发版更新：由 Workbox 自动生成 precache manifest 与缓存版本；`registerType: 'autoUpdate'`，新版本激活后自动清理旧缓存并刷新页面，无需手动维护 `VERSION`。
 
 > 注意：首次访问时 Service Worker 在页面加载后才接管，所以「第一次打开就立刻断网刷新」尚无缓存；再联网刷新一次即可完全离线。手机真机定位需要 HTTPS，桌面 `localhost` 可直接用。
 
@@ -106,7 +106,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 
 | 场景 | 行为 |
 | --- | --- |
-| 页面首次打开 | 加载内置示例快照（`data/demo-data.js`），零网络请求 |
+| 页面首次打开 | 加载内置示例快照（`public/data/demo-data.js`），零网络请求 |
 | 中心点落在 6 个城市城区 bbox 内，且本机没有该城市数据 | 一次请求下载全市公交站 + 公交线路关系（含完整路径几何），存入 IndexedDB `cities`，**不设过期时间** |
 | 之后切半径 / 地图选点 / 定位 / 切回该城市 | 从 IndexedDB 读整城数据，在本地按当前中心和半径裁剪，**不再请求 Overpass** |
 | 再次打开页面 | 启动时从 IndexedDB 恢复上次下载的城市数据并替换示例，零请求 |
@@ -127,24 +127,26 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 
 ```
 
-源码全部在 `src/*.ts`；`dist/app.js` 是构建产物（已加入 `.gitignore`，`npm start` / `npm run build` 自动生成）。
+源码全部在 `src/*.ts`；`dist/` 是 Vite 构建产物（已加入 `.gitignore`，`npm run build` 自动生成，包含 Workbox 生成的 `sw.js`）。
 
 ```
-index.html              页面骨架（含 manifest / iOS 元信息 / 安装按钮 / 主题按钮，加载 dist/app.js）
+index.html              页面骨架（含 manifest / iOS 元信息 / 安装按钮 / 主题按钮，入口 /src/main.ts）
+vite.config.ts          Vite 配置 + vite-plugin-pwa：manifest 与 Workbox 缓存策略（应用外壳预缓存、页面 NetworkFirst、同源资源 SWR、瓦片 CacheFirst 260 条）
 tsconfig.json           TypeScript 配置（strict、ES2022、允许 .ts 导入扩展名、仅可擦除语法）
 styles.css              样式（深色玻璃面板 + 移动端底部抽屉 + 安全区适配 + 昼夜双主题变量）
-manifest.webmanifest    PWA 清单（名称、独立窗口、图标、主题色）
-sw.js                   Service Worker：应用外壳预缓存（dist/app.js）+ 底图瓦片运行时缓存
-icons/                  192 / 512 / maskable 512 / apple-touch-icon 图标
-vendor/                 本地打包的 MapLibre GL JS v6（mjs + worker + css + .d.mts 类型声明）
-data/
-  demo-raw.json         内置示例原始 Overpass 响应（昆明 · 南屏街 500 m）
-  demo-data.js          同上的 JS 包装，供 <script> 直接加载
+public/                 无需打包的静态资源，原样复制到 dist/
+  manifest 由 vite-plugin-pwa 生成；sw.js 由 Workbox 生成
+  icons/                192 / 512 / maskable 512 / apple-touch-icon 图标
+  vendor/               MapLibre GL JS v6 的 worker / css（主 mjs 与类型声明仍在根 vendor/）
+  data/
+    demo-raw.json       内置示例原始 Overpass 响应（昆明 · 南屏街 500 m）
+    demo-data.js        同上的 JS 包装，供 <script> 直接加载
+vendor/                 本地打包的 MapLibre GL JS v6 主模块与类型声明
 src/
   types.ts              共享类型：原始数据、站点/线路/模型、选择栈与场景
   main.ts               主流程：状态（初始点 + 选择栈为唯一事实来源）、查询调度、区域推导同步、渲染、事件
   selection.ts          纯函数：多级选择栈规则、从初始点 + 选择栈推导地图查询区域
-  pwa.ts                Service Worker 注册与“安装到桌面”入口（含 iOS 指引；本地开发自动跳过并清理旧 SW / 缓存）
+  pwa.ts                PWA 注册（virtual:pwa-register / Workbox）与“安装到桌面”入口（含 iOS 指引；本地开发自动跳过并清理旧 SW / 缓存）
   mapview.ts            MapLibre 封装：按完整模型列表声明式重建线路图层（每条线路独立源与图层）、手动像素级命中检测、缩放停稳后重烘焙、底图显示/隐藏开关、昼夜底图切换、沿途站点图层、提示回调
   transit.ts            Overpass JSON → 模型（站点、合并线路、几何、方向的段范围、沿途站点顺序与是否落在已绘制轨迹上）；冲突图；紧凑存储与摘要
   colors.ts             OKLCH 候选色 + 冲突图着色（确定、不重复、拉大相邻色差）+ 按主题微调明度
@@ -157,9 +159,7 @@ src/
   cities.ts             6 个城市的城区 bbox 与查找
   cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）
 scripts/
-  build.mjs             esbuild 打包脚本（--watch 可监听重建；不包含任何 key，高德 key 由界面配置并保存在本机）
-  serve.mjs             零依赖静态服务器
-  fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → data/demo-raw.json / demo-data.js
+  fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → public/data/demo-raw.json / demo-data.js
   test-model.mjs        纯逻辑测试（node scripts/test-model.mjs 或 npm test）
 docs/                   界面截图
 ```
@@ -169,7 +169,7 @@ docs/                   界面截图
 ```bash
 npm test                                   # 模型、配色、偏移、集束/绕行、半径换算、紧凑存储、城市范围、昼夜主题判定等断言
 npm run typecheck                          # tsc --noEmit 严格类型检查
-npm run build && node scripts/serve.mjs    # 打包并启动本地服务
+npm run build && npm start               # 构建并预览生产版本
 npm run snapshot                           # 重新采一份内置示例（node scripts/fetch-snapshot.mjs <lat> <lon> <radius> <label>）
 ```
 
@@ -183,7 +183,7 @@ npm run snapshot                           # 重新采一份内置示例（node 
 - 浏览器 IndexedDB 配额因环境而异；存储失败会提示但不影响本次使用。
 - 进入页面会自动请求一次定位权限；若浏览器拒绝或超时，页面会保留内置示例并提示改用「地图选点」，不影响后续手动点「使用我的位置」。
 - PWA 的安装、Service Worker 与定位都要求 HTTPS（`localhost` 例外）。离线能力依赖至少一次联网访问完成 Service Worker 接管；底图瓦片运行时缓存限量 260 条（约 15–30 MB），离线时未缓存区域底图会空白，但线路与站点（来自示例或已缓存的城市数据）仍可显示与交互。
-- 本地开发（`localhost` / `127.0.0.1` / `*.localhost`）默认**关闭 Service Worker 缓存**：页面不注册新的 SW，`sw.ts` 在本地被激活时会自毁清空 `nearby-bus-*` 缓存并注销自己，避免调试时读到旧 JS / CSS；正式部署走 HTTPS 域名时照常启用。
+- 本地开发（`localhost` / `127.0.0.1` / `*.localhost`）默认**关闭 Service Worker 缓存**：Vite 开发服务器不生成 SW，页面不注册，并会清掉历史上手写 SW（`nearby-bus-*`）与 `workbox-*` 缓存；正式部署走 HTTPS 域名时由 vite-plugin-pwa 自动启用。
 - OSM 数据的站点与线路完整度因城市而异；OSM 坐标为 WGS-84，与国内高德 / 腾讯地图（GCJ-02）底图直接叠加会有偏移，本项目的底图使用 OpenFreeMap / OSM，不受影响。
 - 数据源署名跟随当前结果：OSM 结果标「数据 © OpenStreetMap contributors（ODbL）」；高德回退结果标「数据 © 高德地图（GCJ-02 已纠偏为 WGS-84）」。使用高德数据时请遵守高德开放平台的服务条款与配额限制。
 - 高德回退的限制：① 首次查询一个新片区会消耗数十次高德「公交路线关键字查询」高级接口配额，个人 key 的 QPS/日配额有限，界面会显示限流/配额错误；② `bus/linename` 只返回线路名、方向、完整的单方向站点序列；环线或分时段线路（如 `15路(19:00-21:00)`）按其各方向独立处理；③ 站点去重以高德 BV id 为准，同一物理站不同方向仍是两个站台；④ 纯静态前端无法隐藏 key，公网部署请加代理或白名单。
