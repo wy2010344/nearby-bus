@@ -10,6 +10,12 @@ import { findCity } from './cities.ts';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.ts';
 import { placeSelection, deriveAnchors, areaKey } from './selection.ts';
 import type { SelectionLookup } from './selection.ts';
+import { searchAll, findStopsByName } from './search.ts';
+import type { SearchHit } from './search.ts';
+import { computeReach } from './reach.ts';
+import { planTripMany } from './trip.ts';
+import type { TripPlan } from './trip.ts';
+import { encodeView, decodeView } from './share.ts';
 import { assignColors, adaptColorForTheme } from './colors.ts';
 import { assignOffsets } from './offsets.ts';
 import {
@@ -181,6 +187,26 @@ const els = {
   btnSettingsCancel: byId<HTMLButtonElement>('btn-settings-cancel'),
   btnCacheClear: byId<HTMLButtonElement>('btn-cache-clear'),
   storageUsage: byId<HTMLElement>('storage-usage'),
+  inpSearch: byId<HTMLInputElement>('inp-search'),
+  btnSearchClear: byId<HTMLButtonElement>('btn-search-clear'),
+  searchResults: byId<HTMLElement>('search-results'),
+  btnLabels: byId<HTMLButtonElement>('btn-labels'),
+  btnTrip: byId<HTMLButtonElement>('btn-trip'),
+  btnShare: byId<HTMLButtonElement>('btn-share'),
+  dlgShare: byId<HTMLDialogElement>('dlg-share'),
+  inpShareUrl: byId<HTMLInputElement>('inp-share-url'),
+  btnShareCopy: byId<HTMLButtonElement>('btn-share-copy'),
+  btnSharePng: byId<HTMLButtonElement>('btn-share-png'),
+  btnShareDone: byId<HTMLButtonElement>('btn-share-done'),
+  btnShareClose: byId<HTMLButtonElement>('btn-share-close'),
+  dlgTrip: byId<HTMLDialogElement>('dlg-trip'),
+  tripForm: byId<HTMLFormElement>('trip-form'),
+  inpTripFrom: byId<HTMLInputElement>('inp-trip-from'),
+  inpTripTo: byId<HTMLInputElement>('inp-trip-to'),
+  tripStopList: byId<HTMLDataListElement>('trip-stop-list'),
+  tripResults: byId<HTMLElement>('trip-results'),
+  btnTripClose: byId<HTMLButtonElement>('btn-trip-close'),
+  btnTripDone: byId<HTMLButtonElement>('btn-trip-done'),
 };
 
 /* ---------------- 类型 ---------------- */
@@ -259,6 +285,10 @@ interface AppState {
   pickMode: boolean;
   locating: boolean;
   basemapVisible: boolean;
+  /** 地图上是否显示线路号标注（碰撞避让） */
+  lineLabels: boolean;
+  /** N 站可达：0 关闭；1 / 3 / 5 表示从最后一个选中站点最多坐几站 */
+  reachSteps: number;
   theme: ResolvedTheme;
   themeMode: ThemeMode;
   /** 沿途站点索引（含半径外的）：key → 站点信息 */
@@ -318,6 +348,24 @@ function renderSheet(): void {
   els.sheetAction.textContent = sheetCollapsed ? '展开面板' : '收起看地图';
   els.btnSheet.title = sheetCollapsed ? '展开面板' : '收起面板，查看整张地图';
   els.btnSheet.setAttribute('aria-label', sheetCollapsed ? '展开线路面板' : '收起面板，查看整张地图');
+  syncLabelInsets();
+}
+
+/** 线路号标注避让时排除面板 / 底部抽屉遮挡的区域，标签只放在真正看得见的地图上 */
+function syncLabelInsets(): void {
+  let left = 0;
+  let right = 0;
+  let top = 0;
+  let bottom = 0;
+  const r = els.panel?.getBoundingClientRect();
+  if (r && r.width > 0 && r.height > 0) {
+    if (isMobileSheet()) {
+      bottom = Math.max(0, window.innerHeight - r.top + 6);
+    } else {
+      left = Math.max(0, r.right + 6);
+    }
+  }
+  mapView.setLabelInsets({ left, top, right, bottom });
 }
 
 function setSheetCollapsed(collapsed: boolean, { persist = true } = {}): void {
@@ -434,6 +482,37 @@ function renderBasemapButton(): void {
   b.innerHTML = on ? BASEMAP_ICONS.on : BASEMAP_ICONS.off;
 }
 
+/* ---------------- 线路号标注开关 ---------------- */
+
+const LABELS_PREF_KEY = 'nearby-bus:labels';
+
+function loadLabelsPref(): boolean {
+  try {
+    const v = localStorage.getItem(LABELS_PREF_KEY);
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
+}
+
+function saveLabelsPref(v: boolean): void {
+  try {
+    localStorage.setItem(LABELS_PREF_KEY, v ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+}
+
+function renderLabelsButton(): void {
+  const b = els.btnLabels;
+  if (!b) return;
+  const on = state.lineLabels;
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.title = on ? '隐藏线路号标注' : '显示线路号标注';
+  b.setAttribute('aria-label', b.title);
+  b.classList.toggle('is-off', !on);
+}
+
 /* ---------------- 状态 ---------------- */
 
 const state: AppState = {
@@ -462,6 +541,8 @@ const state: AppState = {
   pickMode: false,
   locating: false,
   basemapVisible: true, // 底图是否显示（只画线网时可关掉，避免底图干扰）
+  lineLabels: true, // 是否显示线路号标注（默认开启，可记忆）
+  reachSteps: 0, // N 站可达（默认关闭）
   theme: 'night', // 当前生效的主题：白天 / 夜间
   themeMode: 'auto', // 用户选择的模式：自动 / 白天 / 夜间
   alongStopByKey: new Map(), // 沿途站点索引（含半径外的）
@@ -475,6 +556,24 @@ let loadingKey: string | null = null; // 正在加载的区域键
 
 // 主题控制器：自动模式按本地时间切换昼夜，手动模式固定一种。
 // 必须在建地图之前创建——地图创建时会读 <html data-theme> 决定用哪套底图。
+// 地址栏 hash 同步的开关与上次写入值：主题 / 地图初始化回调里也可能触发 syncShareHash，所以先声明。
+let hashSyncEnabled = false;
+let lastShareHash = '';
+// 地址栏自动同步的 hash 记在 sessionStorage：同一标签页刷新时据此识别「这是自己写的状态」，
+// 不把它当成别人分享来的视角（否则刷新后会跳过自动定位、也不沿用记住的半径）。
+// 从分享链接还原的标签页则反过来：始终以地址栏 hash 为准，刷新后仍是分享的视角。
+let hashRestoredFromLink = false;
+const AUTO_HASH_KEY = 'nearby-bus:auto-hash';
+
+function isOwnAutoHash(): boolean {
+  try {
+    const raw = location.hash || '';
+    return !!raw && sessionStorage.getItem(AUTO_HASH_KEY) === raw;
+  } catch {
+    return false;
+  }
+}
+
 const THEME_MODE_LABEL: Record<ThemeMode, string> = {
   auto: '自动（按本地时间）',
   day: '白天',
@@ -488,6 +587,7 @@ const themeController = createThemeController({
     renderThemeButton();
     // 列表里的线路色块跟地图上的颜色保持一致，主题换了要重画
     renderList();
+    syncShareHash();
   },
 });
 
@@ -534,6 +634,7 @@ const mapView: MapViewAPI = createMapView(els.map, {
     state.basemapVisible = visible;
     saveBasemapPref(visible);
     renderBasemapButton();
+    syncShareHash();
   },
   onPick: ({ lat, lon }) => {
     setPickMode(false, { keepSheet: true });
@@ -1024,6 +1125,7 @@ function loadDemo({ initial = false } = {}): boolean {
   state.error = null;
   state.hint = '';
   state.selStack = [];
+  state.reachSteps = 0;
   state.tab = 'lines';
   state.origin = { lat: d.meta.lat, lon: d.meta.lon, radius: state.radius };
   state.center = { lat: d.meta.lat, lon: d.meta.lon };
@@ -1183,6 +1285,19 @@ function reconcile({
   mapView.setSelection({ lineKeys: sd.lines, stopKeys: sd.stops });
   mapView.setCandidates(sd.cand);
 
+  // N 站可达：从最后一个选中的站点出发，沿当前显示模型的站序 BFS
+  let reachItems: Array<{ key: string; steps: number }> = [];
+  if (state.reachSteps > 0 && sd.stops.length) {
+    const fromStop = sd.stops[sd.stops.length - 1];
+    const reachLines = new Map<string, Line>();
+    for (const m of models) for (const l of m.lines) if (!reachLines.has(l.key)) reachLines.set(l.key, l);
+    const stepMap = computeReach([...reachLines.values()], fromStop, state.reachSteps);
+    for (const [key, steps] of stepMap) {
+      if (key !== fromStop && steps > 0) reachItems.push({ key, steps });
+    }
+  }
+  mapView.setReach(reachItems);
+
   // 还没有记录、或只有高德渐进结果的区域都算缺失，需要（继续）加载
   const missing = anchors.filter((a) => {
     const rec = state.areaStore.get(a.key);
@@ -1192,6 +1307,7 @@ function reconcile({
     loadArea(missing[missing.length - 1], { force });
   }
 
+  syncShareHash();
   renderAll();
 }
 
@@ -1203,6 +1319,7 @@ function restartAt(center: LatLon, { animate = true, force = false } = {}): void
   state.origin = { lat: center.lat, lon: center.lon, radius: state.radius };
   state.center = { lat: center.lat, lon: center.lon };
   state.selStack = [];
+  state.reachSteps = 0;
   state.areaStore.clear();
   state.viewScene = null;
   state.appliedModels = null;
@@ -1276,6 +1393,12 @@ function afterSelect(): void {
   else if (top?.kind === 'stop') scrollRowIntoView(`[data-stop="${sel(top.key)}"]`);
 }
 
+/** 切换「N 站可达」高亮档位（再点一次同一档关闭）；不移动地图视角 */
+function toggleReach(n: number): void {
+  state.reachSteps = state.reachSteps === n ? 0 : n;
+  reconcile({ animate: false, keepZoom: true });
+}
+
 /**
  * 选中一条线路：已经选过就切回那一层（更深清掉），
  * 否则按层级规则放进该在的那一层并清掉更深的层。
@@ -1311,6 +1434,7 @@ function selectStop(key: string): void {
 function clearSelection(): void {
   if (!state.selStack.length) return;
   state.selStack = [];
+  state.reachSteps = 0;
   afterSelect();
 }
 
@@ -1918,6 +2042,50 @@ function renderStopsTab(): HTMLElement | DocumentFragment {
         h('button', { class: 'link-btn', type: 'button', onClick: () => clearSelection() }, '清除'),
       ),
     );
+
+    // N 站可达：从最后选中的站点上车，最多坐 1 / 3 / 5 站能到哪些站
+    const reachLines = new Map<string, Line>();
+    for (const m of state.models) for (const l of m.lines) if (!reachLines.has(l.key)) reachLines.set(l.key, l);
+    const reach5 = computeReach([...reachLines.values()], last.key, 5);
+    const countUpTo = (n: number): number => {
+      let c = 0;
+      for (const [k, st] of reach5) if (k !== last.key && st <= n) c++;
+      return c;
+    };
+    if (reach5.size > 1) {
+      frag.append(
+        h(
+          'div',
+          { class: 'reach-bar' },
+          h(
+            'span',
+            {},
+            state.reachSteps > 0
+              ? `从 ${last.name} 出发 · ${state.reachSteps} 站内可达 ${countUpTo(state.reachSteps)} 站`
+              : '站数可达：从该站上车最多坐几站',
+          ),
+          ...[1, 3, 5].map((n) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `reach-chip${state.reachSteps === n ? ' is-on' : ''}`,
+                dataset: { reach: String(n) },
+                'aria-pressed': state.reachSteps === n ? 'true' : 'false',
+                title: `高亮从该站出发 ${n} 站内能到的站点（地图上的橙色小圆点）`,
+                onClick: (e: MouseEvent) => {
+                  e.stopPropagation();
+                  toggleReach(n);
+                },
+              },
+              `${n} 站`,
+              h('span', { class: 'n' }, String(countUpTo(n))),
+            ),
+          ),
+          state.reachSteps > 0 ? h('span', {}, '· 点橙色小圆点可继续跳转') : null,
+        ),
+      );
+    }
   }
   for (const st of model.stops) {
     const selected = selStopKeys.has(st.key);
@@ -2145,6 +2313,8 @@ function renderAll(): void {
   renderStats();
   renderTabs();
   renderList();
+  renderLabelsButton();
+  renderSearch();
   syncControls();
   renderSheet();
   renderSettingsButton();
@@ -2286,6 +2456,438 @@ function saveAmapKeyFromDialog(): void {
   }
 }
 
+/* ---------------- URL 分享状态 ---------------- */
+
+function shareHash(): string {
+  return (
+    '#' +
+    encodeView({
+      lat: state.origin.lat,
+      lon: state.origin.lon,
+      radius: state.origin.radius,
+      stack: state.selStack,
+      theme: state.themeMode,
+      basemap: state.basemapVisible,
+      labels: state.lineLabels,
+    })
+  );
+}
+
+function currentShareUrl(): string {
+  try {
+    return `${location.origin}${location.pathname}${location.search}${shareHash()}`;
+  } catch {
+    return location.href;
+  }
+}
+
+/** 把当前视角状态写回地址栏 hash（replaceState，不产生历史记录） */
+function syncShareHash(): void {
+  if (!hashSyncEnabled) return;
+  try {
+    const hash = shareHash();
+    if (hash === lastShareHash) return;
+    lastShareHash = hash;
+    history.replaceState(null, '', `${location.pathname}${location.search}${hash}`);
+    if (!hashRestoredFromLink) {
+      try {
+        sessionStorage.setItem(AUTO_HASH_KEY, hash);
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* file:// 等环境不允许改地址：忽略 */
+  }
+}
+
+/* ---------------- 本地搜索（线路号 / 站名） ---------------- */
+
+let searchQuery = '';
+let searchHits: SearchHit[] = [];
+
+function searchLinesPool(): Line[] {
+  const seen = new Set<string>();
+  const lines: Line[] = [];
+  for (const m of state.models) {
+    for (const l of m.lines) {
+      if (seen.has(l.key)) continue;
+      seen.add(l.key);
+      lines.push(l);
+    }
+  }
+  return lines;
+}
+
+function searchLineBadge(line: Line): HTMLElement {
+  const c = displayColor(line);
+  return h(
+    'span',
+    {
+      class: 'search-badge',
+      style: {
+        background: tint(c, state.theme === 'day' ? '22' : '33'),
+        color: state.theme === 'day' ? c : lighten(c, 0.3),
+        boxShadow: `inset 0 0 0 1px ${tint(c, '55')}`,
+      },
+    },
+    line.badge,
+  );
+}
+
+function renderSearch(): void {
+  const q = searchQuery.trim();
+  els.btnSearchClear.hidden = !searchQuery;
+  if (!q) {
+    searchHits = [];
+    els.searchResults.hidden = true;
+    els.searchResults.replaceChildren();
+    return;
+  }
+  const lines = searchLinesPool();
+  const stops = [...state.stopInfoByKey.values()];
+  searchHits = searchAll(lines, stops, q, 8);
+  els.searchResults.hidden = false;
+  if (!searchHits.length) {
+    els.searchResults.replaceChildren(
+      h(
+        'div',
+        { class: 'search-empty' },
+        state.loading
+          ? '数据还在加载，稍等一下再搜…'
+          : '当前已加载的线路和站点里没有匹配项；试试更完整的线路号 / 站名，或先更新数据、换个范围。',
+      ),
+    );
+    return;
+  }
+  const rows: HTMLElement[] = [];
+  for (const hit of searchHits) {
+    if (hit.type === 'line') {
+      const line = lines.find((l) => l.key === hit.key);
+      if (!line) continue;
+      rows.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'search-row is-line',
+            role: 'option',
+            dataset: { searchLine: line.key },
+            onClick: () => chooseSearchHit(hit),
+          },
+          h('span', { class: 'search-kind' }, '线路'),
+          searchLineBadge(line),
+          h(
+            'span',
+            { class: 'search-main' },
+            h('span', { class: 'search-title' }, line.title),
+            h('span', { class: 'search-sub' }, `${lineSubtitle(line)} · 半径内 ${line.displayStopKeys.length} 站`),
+          ),
+        ),
+      );
+    } else {
+      const stop = state.stopInfoByKey.get(hit.key);
+      if (!stop) continue;
+      const serving = stop.lines?.length || 0;
+      rows.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'search-row',
+            role: 'option',
+            dataset: { searchStop: stop.key },
+            onClick: () => chooseSearchHit(hit),
+          },
+          h('span', { class: 'search-kind' }, '站点'),
+          h(
+            'span',
+            { class: 'search-main' },
+            h('span', { class: 'search-title' }, stop.name || '未命名站点'),
+            h(
+              'span',
+              { class: 'search-sub' },
+              `${stop.inRadius ? `${stop.dist} m` : `范围外 ${(stop.dist / 1000).toFixed(1)} km`} · ${
+                serving ? `经过 ${serving} 条线路` : '位于线路沿途'
+              }`,
+            ),
+          ),
+        ),
+      );
+    }
+  }
+  els.searchResults.replaceChildren(...rows);
+}
+
+function clearSearch(): void {
+  searchQuery = '';
+  els.inpSearch.value = '';
+  renderSearch();
+}
+
+function chooseSearchHit(hit: SearchHit): void {
+  if (state.loading) {
+    toast('数据加载中，稍等一下再选', 'info', 2600);
+    return;
+  }
+  if (!state.model) return;
+  clearSearch();
+  if (hit.type === 'line') selectLine(hit.key);
+  else selectStop(hit.key);
+  els.inpSearch.blur();
+}
+
+/* ---------------- 换乘查询（A → B） ---------------- */
+
+function tripStopPool(): StopInfo[] {
+  return [...state.stopInfoByKey.values()].filter((s) => s.name && s.name !== '未命名站点');
+}
+
+function openTrip(): void {
+  if (els.dlgTrip.open) return;
+  // datalist：同名站只列一次（按站名去重）
+  const names = new Set<string>();
+  for (const s of tripStopPool()) names.add(s.name.trim());
+  const sorted = [...names].filter(Boolean).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+  els.tripStopList.replaceChildren(...sorted.map((n) => h('option', { value: n })));
+  const top = selTop();
+  const selectedStop = top?.kind === 'stop' ? findStopInfo(top.key) : null;
+  if (selectedStop?.name && selectedStop.name !== '未命名站点') els.inpTripFrom.value = selectedStop.name;
+  els.tripResults.replaceChildren();
+  els.dlgTrip.showModal();
+  requestAnimationFrame(() => {
+    const target = els.inpTripFrom.value.trim() ? els.inpTripTo : els.inpTripFrom;
+    target.focus();
+  });
+}
+
+function closeTrip(): void {
+  if (els.dlgTrip.open) els.dlgTrip.close();
+}
+
+function tripColorStyle(line: Line | undefined): Record<string, string> {
+  const c = line ? displayColor(line) : '#64748b';
+  return {
+    background: tint(c, state.theme === 'day' ? '22' : '33'),
+    color: state.theme === 'day' ? c : lighten(c, 0.3),
+    boxShadow: `inset 0 0 0 1px ${tint(c, '55')}`,
+  };
+}
+
+function tripBadgeEl(line: Line | undefined, key: string): HTMLElement {
+  return h('span', { class: 'trip-badge', style: tripColorStyle(line) }, line?.badge || key);
+}
+
+function pickTripLine(key: string, note = ''): void {
+  closeTrip();
+  if (state.loading) {
+    toast('数据还在加载，稍后再在图上查看', 'info', 2800);
+    return;
+  }
+  if (!state.model) return;
+  const badge = state.lineByKey.get(key)?.badge || mapView.getLine(key)?.badge || key;
+  selectLine(key);
+  toast(note ? `已选中 ${badge} · ${note}` : `已选中 ${badge}`, 'info', 3400);
+}
+
+function runTrip(): void {
+  const stops = tripStopPool();
+  const fromName = els.inpTripFrom.value.trim();
+  const toName = els.inpTripTo.value.trim();
+  const out = els.tripResults;
+  if (!fromName || !toName) {
+    out.replaceChildren(h('div', { class: 'trip-empty trip-error' }, '请填写起点站和终点站。'));
+    return;
+  }
+  // 同名站点可能分上下行两个站台：把同名站点的 key 一起交给换乘计算
+  const fromStops = findStopsByName(stops, fromName);
+  const toStops = findStopsByName(stops, toName);
+  if (!fromStops.length || !toStops.length) {
+    const missing = [!fromStops.length ? `起点「${fromName}」` : '', !toStops.length ? `终点「${toName}」` : '']
+      .filter(Boolean)
+      .join('、');
+    out.replaceChildren(
+      h(
+        'div',
+        { class: 'trip-empty trip-error' },
+        `当前已加载的站点里找不到 ${missing}；请从下拉提示里选站名，或先加载那片区域。`,
+      ),
+    );
+    return;
+  }
+  const fromKeys = fromStops.map((s) => s.key);
+  const toKeys = toStops.map((s) => s.key);
+  if (fromKeys.every((k) => toKeys.includes(k)) && toKeys.every((k) => fromKeys.includes(k))) {
+    out.replaceChildren(h('div', { class: 'trip-empty' }, '起点和终点是同一个站。'));
+    return;
+  }
+  const lines = searchLinesPool();
+  const plan = planTripMany(lines, fromKeys, toKeys);
+  renderTripResults(plan, fromStops[0], toStops[0], lines);
+}
+
+function renderTripResults(plan: TripPlan, from: StopInfo, to: StopInfo, lines: Line[]): void {
+  const byKey = new Map(lines.map((l) => [l.key, l]));
+  const out = els.tripResults;
+  const nodes: HTMLElement[] = [];
+  if (!plan.direct.length && !plan.transfers.length) {
+    out.replaceChildren(
+      h(
+        'div',
+        { class: 'trip-empty' },
+        `没有找到从「${from.name}」到「${to.name}」的直达或一次同站换乘方案；可能超出了当前已加载的线路数据，换个已下载的范围再试。`,
+      ),
+    );
+    return;
+  }
+  if (plan.direct.length) {
+    nodes.push(h('div', { class: 'trip-summary' }, `直达 · ${plan.direct.length} 条线路`));
+    for (const d of plan.direct) {
+      const line = byKey.get(d.lineKey);
+      nodes.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'trip-row',
+            dataset: { tripDirect: d.lineKey },
+            title: `在图上选中 ${line?.badge || d.lineKey}`,
+            onClick: () => pickTripLine(d.lineKey),
+          },
+          h('span', { class: 'trip-tag' }, '直达'),
+          tripBadgeEl(line, d.lineKey),
+          h(
+            'span',
+            { class: 'trip-legs' },
+            h('span', {}, `${from.name} → ${to.name}`),
+            h('span', { class: 'trip-arrow' }, `· ${d.stops} 站`),
+          ),
+          h(
+            'span',
+            { class: 'trip-meta' },
+            `${line?.title || d.lineKey}${d.dir ? ` · ${d.dir}` : ''} · 点一下在地图上选中这条线路`,
+          ),
+        ),
+      );
+    }
+  }
+  if (plan.transfers.length) {
+    nodes.push(h('div', { class: 'trip-summary' }, `一次换乘（同站换乘）· ${plan.transfers.length} 个方案`));
+    for (const t of plan.transfers) {
+      const l1 = byKey.get(t.first.lineKey);
+      const l2 = byKey.get(t.second.lineKey);
+      const transfer = state.stopInfoByKey.get(t.transferKey);
+      const transferName = transfer?.name || t.transferKey;
+      const l2badge = l2?.badge || t.second.lineKey;
+      nodes.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'trip-row is-transfer',
+            dataset: { tripTransfer: `${t.first.lineKey}|${t.transferKey}|${t.second.lineKey}` },
+            title: `在图上选中第 1 程 ${l1?.badge || t.first.lineKey}`,
+            onClick: () => pickTripLine(t.first.lineKey, `第 2 程在「${transferName}」换乘 ${l2badge}`),
+          },
+          h('span', { class: 'trip-tag' }, '一次换乘'),
+          h(
+            'span',
+            { class: 'trip-legs' },
+            tripBadgeEl(l1, t.first.lineKey),
+            h('span', { class: 'trip-arrow' }, `→ 在 ${transferName} 换 →`),
+            tripBadgeEl(l2, t.second.lineKey),
+          ),
+          h(
+            'span',
+            { class: 'trip-meta' },
+            `共 ${t.totalStops} 站（${t.first.stops} + ${t.second.stops}）· ${from.name} → ${transferName} → ${to.name} · 点一下选中第 1 程`,
+          ),
+        ),
+      );
+    }
+  }
+  out.replaceChildren(...nodes);
+}
+
+/* ---------------- 分享当前视角 / 导出 PNG ---------------- */
+
+function openShare(): void {
+  if (els.dlgShare.open) return;
+  els.inpShareUrl.value = currentShareUrl();
+  els.btnShareCopy.textContent = '复制';
+  els.dlgShare.showModal();
+  requestAnimationFrame(() => {
+    els.inpShareUrl.focus();
+    els.inpShareUrl.select();
+  });
+}
+
+function closeShare(): void {
+  if (els.dlgShare.open) els.dlgShare.close();
+}
+
+async function copyShareUrl(): Promise<void> {
+  const url = els.inpShareUrl.value;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(url);
+    ok = true;
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    try {
+      els.inpShareUrl.focus();
+      els.inpShareUrl.select();
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+  }
+  if (ok) {
+    els.btnShareCopy.textContent = '已复制';
+    toast('视角链接已复制，发给别人就能打开同一片区域', 'info', 3000);
+    window.setTimeout(() => {
+      if (els.btnShareCopy) els.btnShareCopy.textContent = '复制';
+    }, 1800);
+  } else {
+    els.inpShareUrl.focus();
+    els.inpShareUrl.select();
+    toast('浏览器不允许自动复制：链接已全选，请按 Ctrl/⌘ + C', 'error', 4400);
+  }
+}
+
+function exportCurrentPng(): void {
+  const amap = state.source?.kind === 'amap';
+  const attribution = amap
+    ? '数据 © 高德地图（GCJ-02 已纠偏） · 附近公交线网'
+    : '数据 © OpenStreetMap contributors (ODbL) · 附近公交线网';
+  const title = `附近公交线网 · 半径 ${formatRadius(state.radius)}${
+    state.selStack.length ? ` · 已选 ${state.selStack.length} 层` : ''
+  }`;
+  const dataUrl = mapView.exportImage({ title, attribution });
+  if (!dataUrl) {
+    toast('导出图片失败（可能画布内容受限）：可以关闭底图后再导出，或换一个浏览器', 'error', 5200);
+    return;
+  }
+  try {
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(
+      now.getHours(),
+    )}${pad2(now.getMinutes())}`;
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = `nearby-bus-${stamp}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast('已导出当前画面 PNG', 'info', 3200);
+  } catch {
+    toast('导出图片失败', 'error', 3600);
+  }
+}
+
 /* ---------------- 事件绑定 ---------------- */
 
 function bindEvents(): void {
@@ -2419,10 +3021,64 @@ function bindEvents(): void {
     commitRadius(Number(els.inpRadius.value));
   });
 
+  window.addEventListener('resize', () => syncLabelInsets());
+
+  // 本地搜索
+  els.inpSearch.addEventListener('input', () => {
+    searchQuery = els.inpSearch.value;
+    renderSearch();
+  });
+  els.inpSearch.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (searchHits.length) chooseSearchHit(searchHits[0]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (searchQuery) clearSearch();
+      else els.inpSearch.blur();
+    }
+  });
+  els.btnSearchClear.addEventListener('click', () => {
+    clearSearch();
+    els.inpSearch.focus();
+  });
+
+  // 线路号标注开关
+  els.btnLabels.addEventListener('click', () => {
+    state.lineLabels = !state.lineLabels;
+    mapView.setLineLabels(state.lineLabels);
+    saveLabelsPref(state.lineLabels);
+    renderLabelsButton();
+    syncShareHash();
+  });
+
+  // 换乘查询弹窗
+  els.btnTrip.addEventListener('click', () => openTrip());
+  els.btnTripClose.addEventListener('click', () => closeTrip());
+  els.btnTripDone.addEventListener('click', () => closeTrip());
+  els.tripForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runTrip();
+  });
+  els.dlgTrip.addEventListener('click', (e) => {
+    if (e.target === els.dlgTrip) closeTrip();
+  });
+
+  // 分享 / 导出弹窗
+  els.btnShare.addEventListener('click', () => openShare());
+  els.btnShareClose.addEventListener('click', () => closeShare());
+  els.btnShareDone.addEventListener('click', () => closeShare());
+  els.btnShareCopy.addEventListener('click', () => void copyShareUrl());
+  els.btnSharePng.addEventListener('click', () => exportCurrentPng());
+  els.dlgShare.addEventListener('click', (e) => {
+    if (e.target === els.dlgShare) closeShare();
+  });
+
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    // 设置弹窗打开时，Esc 交给原生 dialog 关闭，不要顺带清掉地图选择
-    if (els.dlgSettings.open) return;
+    // 任何弹窗打开时，Esc 交给原生 dialog 关闭，不要顺带清掉地图选择
+    if (document.querySelector('dialog[open]')) return;
     if (state.pickMode) {
       setPickMode(false);
       return;
@@ -2435,10 +3091,17 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
-  // 底图开关：恢复上次的选择（默认显示底图）
-  setBasemapVisible(loadBasemapPref());
-  // 半径：恢复上次选择的范围
-  state.radiusPref = loadRadiusPref();
+  // 分享链接：地址栏 hash 里带着中心点 / 半径 / 选择栈 / 显示设置时按它还原；
+  // 但如果这个 hash 是本标签页自己自动同步的（刷新 / 重开同一地址），按正常启动来（自动定位 + 上次半径）
+  const shared = isOwnAutoHash() ? null : decodeView(location.hash);
+  if (shared?.theme) themeController.setMode(shared.theme);
+  state.lineLabels = shared?.labels ?? loadLabelsPref();
+  mapView.setLineLabels(state.lineLabels);
+  renderLabelsButton();
+  // 底图开关：分享链接优先，否则恢复上次的选择（默认显示底图）
+  setBasemapVisible(shared?.basemap ?? loadBasemapPref());
+  // 半径：分享链接优先，否则恢复上次选择的范围
+  state.radiusPref = shared ? shared.radius : loadRadiusPref();
   state.radius = state.radiusPref;
   updateRadiusUI();
   // 窄屏：恢复上次的面板收起状态（默认展开）
@@ -2446,6 +3109,25 @@ async function boot(): Promise<void> {
   renderSheet();
   initPWA({ installTip: (msg) => toast(msg, 'info', 6200) });
 
+  if (shared) {
+    // 从链接还原视角：不自动定位、不覆盖 hash，按中心 + 半径 + 选择栈重新推导
+    state.origin = { lat: shared.lat, lon: shared.lon, radius: shared.radius };
+    state.center = { lat: shared.lat, lon: shared.lon };
+    state.selStack = shared.stack.map((it) => ({ ...it }));
+    state.areaStore.clear();
+    state.viewScene = null;
+    state.appliedModels = null;
+    if (demoCovers(shared.lat, shared.lon, shared.radius)) {
+      const d = getDemo();
+      if (d) seedRecord(state.origin, state.radius, d.raw, demoSource(d));
+    }
+    hashRestoredFromLink = true;
+    hashSyncEnabled = true;
+    reconcile({ animate: false, keepZoom: false });
+    return;
+  }
+
+  hashSyncEnabled = true;
   // 先把内置示例画出来（秒开、零请求），随后用当前定位替换
   const demoLoaded = loadDemo({ initial: true });
   if (!demoLoaded) {

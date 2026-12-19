@@ -110,6 +110,7 @@ const OWN_LAYER_IDS = new Set([
   'sel-line',
   'stops-circle',
   'line-stops',
+  'reach-dot',
   'stop-ring',
   'center-halo',
   'center-dot',
@@ -224,6 +225,15 @@ export interface MapViewAPI {
   setSelection(sel?: { lineKeys?: Iterable<string>; stopKeys?: Iterable<string> } | null): void;
   setRadius(radius: number): void;
   setPickMode(on: boolean): void;
+  /** 线路号标注开关 */
+  setLineLabels(visible: boolean): void;
+  isLineLabels(): boolean;
+  /** 标注避让的可视区边距（桌面端面板 / 窄屏底部抽屉遮挡的像素） */
+  setLabelInsets(insets: { left?: number; top?: number; right?: number; bottom?: number }): void;
+  /** N 站可达高亮：站点 key + 最少站数 */
+  setReach(items?: Array<{ key: string; steps: number }> | null): void;
+  /** 导出当前地图画面为 PNG dataURL（含主题背景与标题 / 署名） */
+  exportImage(opts?: { title?: string; attribution?: string }): string | null;
   fit(scene: Scene, animate?: boolean, opts?: { keepZoom?: boolean }): void;
   fitPoints(points: Array<{ lat: number; lon: number }>, opts?: { maxZoom?: number }): void;
 }
@@ -243,6 +253,9 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     basemapVisible: boolean;
     baseVis: Map<string, string>;
     theme: 'day' | 'night';
+    lineLabels: boolean;
+    reach: Array<{ key: string; steps: number }>;
+    labelInsets: { left: number; top: number; right: number; bottom: number };
   } = {
     scene: null,
     model: null, // 最近一次查询的模型（面板列表用）
@@ -256,6 +269,9 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     basemapVisible: true, // 底图是否显示
     baseVis: new Map(), // 隐藏底图前各图层原本的 visibility / 背景色，展开时还原
     theme: initialTheme, // 当前主题：白天 / 夜间
+    lineLabels: true, // 地图上是否显示线路号标注（碰撞避让）
+    reach: [], // N 站可达高亮站点
+    labelInsets: { left: 0, top: 0, right: 0, bottom: 0 }, // 标注避让时排除的面板 / 抽屉区域
   };
   let styleReady = false;
   let fallbackIndex = 0;
@@ -272,6 +288,8 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     dragRotate: false,
     pitchWithRotate: false,
     touchPitch: false,
+    // 导出 PNG 时需要直接读取画布内容（WebGL 默认在绘制后清空缓冲）
+    preserveDrawingBuffer: true,
   });
   map.touchZoomRotate?.disableRotation?.();
   map.keyboard?.disableRotation?.();
@@ -363,6 +381,7 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     };
     set('sel-casing', 'line-color', p.selCasing);
     set('center-dot', 'circle-stroke-color', p.centerRing);
+    set('reach-dot', 'circle-stroke-color', p.centerRing);
     for (const e of state.entries) set(e.casId, 'line-color', p.casing);
   }
 
@@ -392,6 +411,7 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     state.theme = t;
     applyThemePaint();
     refreshBundleData(); // 线路颜色按主题微调后重刷
+    syncLabelDom();
     switchBasemapStyle();
   }
 
@@ -430,7 +450,9 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     applyThemePaint();
     pushScene();
     pushStops();
+    pushReach();
     applySelection();
+    syncLabelDom();
     // 换底图样式（兜底切换 / 主题切换）后要重新按当前开关状态处理一次
     state.baseVis.clear();
     applyBasemapVisibility();
@@ -445,7 +467,10 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     if (Number.isFinite(state.bakedZoom) && Math.abs(z - state.bakedZoom) < 0.2) return;
     state.bakedZoom = z;
     for (const model of state.models) bundleModel(model, z);
-    if (styleReady) refreshBundleData();
+    if (styleReady) {
+      refreshBundleData();
+      scheduleLabelLayout();
+    }
   }
   map.on('zoomend', maybeRebake);
   map.on('moveend', maybeRebake);
@@ -480,9 +505,13 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     addSource('line-stops', { type: 'geojson', data: emptyFC() });
     addSource('stop-ring', { type: 'geojson', data: emptyFC() });
     addSource('center', { type: 'geojson', data: emptyFC() });
+    addSource('reach', { type: 'geojson', data: emptyFC() });
 
-    const addLayer = (def: unknown) => {
-      if (!map.getLayer((def as { id: string }).id)) map.addLayer(def);
+    const addLayer = (def: unknown, beforeId?: string) => {
+      const id = (def as { id: string }).id;
+      if (map.getLayer(id)) return;
+      if (beforeId && map.getLayer(beforeId)) map.addLayer(def, beforeId);
+      else map.addLayer(def);
     };
 
     addLayer({
@@ -517,6 +546,23 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
       layout: LINE_LAYOUT,
       paint: { 'line-color': ['get', 'color'], 'line-opacity': 1, 'line-width': W_SEL },
     });
+    // N 站可达的站点：橙色小圆点，垫在普通站点圆点下面（半径外的可达站也能直接看到、点到）
+    addLayer(
+      {
+        id: 'reach-dot',
+        type: 'circle',
+        source: 'reach',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 4.6, 14, 6.8, 17, 9],
+          'circle-color': ACCENT,
+          'circle-opacity': 0.92,
+          'circle-stroke-color': themePaint().centerRing,
+          'circle-stroke-width': 1.6,
+          'circle-stroke-opacity': 0.95,
+        },
+      },
+      'stops-circle',
+    );
     addLayer({
       id: 'stops-circle',
       type: 'circle',
@@ -733,6 +779,49 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     src.setData({ type: 'FeatureCollection', features: feats });
   }
 
+  /** N 站可达高亮：从当前模型里找站点坐标，写成 GeoJSON 点 */
+  function pushReach(): void {
+    const src = map.getSource?.('reach');
+    if (!src) return;
+    const features: unknown[] = [];
+    const seen = new Set<string>();
+    for (const item of state.reach) {
+      if (!item || seen.has(item.key)) continue;
+      const st = findStop(item.key);
+      if (!st) continue;
+      seen.add(item.key);
+      features.push({
+        type: 'Feature',
+        properties: { stopKey: item.key, steps: item.steps },
+        geometry: { type: 'Point', coordinates: [st.lon, st.lat] },
+      });
+    }
+    src.setData({ type: 'FeatureCollection', features });
+  }
+
+  /** 供导出画面用的圆角矩形路径 */
+  function roundRectPath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+  ): void {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
   function clearSelectionSources(): void {
     map.getSource?.('route-sel')?.setData(emptyFC());
     map.getSource?.('line-stops')?.setData(emptyFC());
@@ -842,7 +931,7 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
   /* ---------------- 命中检测（考虑微偏移，按屏幕像素距离找最近） ---------------- */
 
   function nearestStopHit(point: { x: number; y: number }): string | null {
-    const layers = ['line-stops', 'stop-ring', 'stops-circle'].filter((id) => map.getLayer(id));
+    const layers = ['reach-dot', 'line-stops', 'stop-ring', 'stops-circle'].filter((id) => map.getLayer(id));
     if (!layers.length) return null;
     const pad = 6;
     const feats = map.queryRenderedFeatures(
@@ -964,6 +1053,300 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
     const lineKey = nearestLineHit(point);
     if (lineKey) return { type: 'line', key: lineKey };
     return null;
+  }
+
+  /* ---------------- 线路号标注（DOM 浮层：碰撞避让、可点击选中） ---------------- */
+
+  const labelLayer = document.createElement('div');
+  labelLayer.className = 'nb-labels';
+  labelLayer.setAttribute('aria-hidden', 'true');
+  container.appendChild(labelLayer);
+
+  interface LabelItem {
+    key: string;
+    line: Line;
+    el: HTMLButtonElement;
+    w: number;
+    h: number;
+    order: number;
+  }
+
+  let labelItems: LabelItem[] = [];
+  let labelFrame = 0;
+
+  /**
+   * 线路在当前视野内的可见折线（屏幕坐标，按标注尺寸内缩裁剪），
+   * 从中点向两侧按固定步长取候选落点：靠中间的优先，重叠时沿线路挪开
+   */
+  function labelCandidates(
+    segs: LonLat[][],
+    bounds: { x0: number; y0: number; x1: number; y1: number },
+    hw: number,
+    hh: number,
+  ): Array<[number, number]> {
+    const minX = bounds.x0 + hw + 6;
+    const maxX = bounds.x1 - hw - 6;
+    const minY = bounds.y0 + hh + 6;
+    const maxY = bounds.y1 - hh - 6;
+    if (maxX <= minX || maxY <= minY) return [];
+    const pieces: Array<[number, number, number, number, number]> = [];
+    let total = 0;
+    for (const seg of segs) {
+      let px = 0;
+      let py = 0;
+      let has = false;
+      for (const c of seg) {
+        const p = map.project(c) as { x: number; y: number };
+        if (!has) {
+          px = p.x;
+          py = p.y;
+          has = true;
+          continue;
+        }
+        const dx = p.x - px;
+        const dy = p.y - py;
+        let ok = true;
+        let t0 = 0;
+        let t1 = 1;
+        const edges: Array<[number, number]> = [
+          [-dx, px - minX],
+          [dx, maxX - px],
+          [-dy, py - minY],
+          [dy, maxY - py],
+        ];
+        for (const [pp, qq] of edges) {
+          if (pp === 0) {
+            if (qq < 0) {
+              ok = false;
+              break;
+            }
+            continue;
+          }
+          const r = qq / pp;
+          if (pp < 0) {
+            if (r > t1) {
+              ok = false;
+              break;
+            }
+            if (r > t0) t0 = r;
+          } else {
+            if (r < t0) {
+              ok = false;
+              break;
+            }
+            if (r < t1) t1 = r;
+          }
+        }
+        if (ok && t1 > t0) {
+          const x0 = px + dx * t0;
+          const y0 = py + dy * t0;
+          const x1 = px + dx * t1;
+          const y1 = py + dy * t1;
+          const len = Math.hypot(x1 - x0, y1 - y0);
+          if (len > 0.01) {
+            pieces.push([x0, y0, x1, y1, len]);
+            total += len;
+          }
+        }
+        px = p.x;
+        py = p.y;
+      }
+    }
+    if (total <= 0) return [];
+    const STEP = 26;
+    const half = total / 2;
+    const targets: number[] = [half];
+    for (let d = STEP; d <= half + STEP && targets.length < 64; d += STEP) {
+      if (half - d >= 0) targets.push(half - d);
+      if (half + d <= total) targets.push(half + d);
+    }
+    const out: Array<[number, number]> = [];
+    let acc = 0;
+    let pi = 0;
+    for (const target of targets) {
+      while (pi < pieces.length - 1 && acc + pieces[pi][4] < target) {
+        acc += pieces[pi][4];
+        pi++;
+      }
+      const pc = pieces[pi];
+      const t = pc[4] > 0 ? Math.max(0, Math.min(1, (target - acc) / pc[4])) : 0;
+      out.push([pc[0] + (pc[2] - pc[0]) * t, pc[1] + (pc[3] - pc[1]) * t]);
+    }
+    return out;
+  }
+
+  /** 重建标注元素：选中 / 候选线路的标签优先放置，其余按编号自然序贪心避让 */
+  function syncLabelDom(): void {
+    if (labelFrame) {
+      cancelAnimationFrame(labelFrame);
+      labelFrame = 0;
+    }
+    labelLayer.classList.toggle('is-off', !state.lineLabels);
+    labelLayer.classList.toggle('is-picking', state.pickMode);
+    if (!state.lineLabels) {
+      labelItems = [];
+      labelLayer.replaceChildren();
+      return;
+    }
+    const lines = new Map<string, Line>();
+    for (const m of state.models) for (const l of m.lines) if (!lines.has(l.key)) lines.set(l.key, l);
+    const prio = (l: Line): number =>
+      state.selection.lineKeys.has(l.key) ? 0 : state.candidates.has(l.key) ? 1 : 2;
+    const list = [...lines.values()]
+      .filter((l) => lineRenderSegments(l).length > 0)
+      .sort(
+        (a, b) =>
+          prio(a) - prio(b) ||
+          a.badge.localeCompare(b.badge, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' }) ||
+          a.key.localeCompare(b.key),
+      );
+    labelLayer.replaceChildren();
+    labelItems = list.map((line) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'nb-line-label';
+      // 用 data-label-line 避免和列表行已有的 [data-line] 选择器冲突
+      el.dataset.labelLine = line.key;
+      el.title = `${line.title} · 点击查看线路`;
+      el.tabIndex = -1;
+      const dot = document.createElement('i');
+      dot.className = 'nb-label-dot';
+      dot.style.background = adaptColorForTheme(line.color, state.theme);
+      const text = document.createElement('span');
+      text.textContent = line.badge;
+      el.append(dot, text);
+      el.style.visibility = 'hidden';
+      el.addEventListener('pointerdown', (e) => e.stopPropagation());
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!state.pickMode) handlers.onLineClick?.(line.key);
+      });
+      labelLayer.appendChild(el);
+      return {
+        key: line.key,
+        line,
+        el,
+        w: el.offsetWidth + 4,
+        h: el.offsetHeight + 4,
+        order: prio(line),
+      };
+    });
+    layoutLabels();
+  }
+
+  /** 按当前视野计算每个标注的屏幕位置：沿线路可见部分找不重叠的落点，找不到就先隐藏 */
+  function layoutLabels(): void {
+    if (!labelItems.length) return;
+    if (!styleReady || !state.lineLabels) {
+      for (const it of labelItems) it.el.style.display = 'none';
+      return;
+    }
+    const canvas = map.getCanvas();
+    const w = canvas.clientWidth || window.innerWidth;
+    const h = canvas.clientHeight || window.innerHeight;
+    const placed: Array<[number, number, number, number]> = [];
+    for (const item of labelItems) {
+      const hw = item.w / 2;
+      const hh = item.h / 2;
+      const bounds = {
+        x0: Math.max(0, state.labelInsets.left),
+        y0: Math.max(0, state.labelInsets.top),
+        x1: w - Math.max(0, state.labelInsets.right),
+        y1: h - Math.max(0, state.labelInsets.bottom),
+      };
+      const cands = labelCandidates(lineRenderSegments(item.line), bounds, hw, hh);
+      let pick: [number, number] | null = null;
+      for (const cand of cands) {
+        const x0 = cand[0] - hw;
+        const y0 = cand[1] - hh;
+        const x1 = cand[0] + hw;
+        const y1 = cand[1] + hh;
+        let hit = false;
+        for (const r of placed) {
+          if (x0 < r[2] && x1 > r[0] && y0 < r[3] && y1 > r[1]) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          pick = cand;
+          break;
+        }
+        // 选中线路的标签始终显示：实在避不开就叠着放
+        if (item.order === 0 && !pick) pick = cand;
+      }
+      if (!pick) {
+        item.el.style.display = 'none';
+        continue;
+      }
+      const [px, py] = pick;
+      item.el.style.display = '';
+      item.el.style.visibility = 'visible';
+      item.el.style.transform = `translate3d(${Math.round(px)}px, ${Math.round(py)}px, 0) translate(-50%, -50%)`;
+      item.el.classList.toggle('is-selected', state.selection.lineKeys.has(item.key));
+      item.el.classList.toggle('is-cand', state.candidates.has(item.key));
+      placed.push([px - hw, py - hh, px + hw, py + hh]);
+    }
+  }
+
+  function scheduleLabelLayout(): void {
+    if (labelFrame) return;
+    labelFrame = requestAnimationFrame(() => {
+      labelFrame = 0;
+      layoutLabels();
+    });
+  }
+
+  map.on('move', scheduleLabelLayout);
+  map.on('resize', scheduleLabelLayout);
+
+  /* ---------------- 导出当前画面（合成主题背景 + 标题 / 署名） ---------------- */
+
+  function exportImage({ title = '', attribution = '' }: { title?: string; attribution?: string } = {}): string | null {
+    try {
+      const src = map.getCanvas();
+      if (!src || !src.width || !src.height) return null;
+      const out = document.createElement('canvas');
+      out.width = src.width;
+      out.height = src.height;
+      const ctx = out.getContext('2d');
+      if (!ctx) return null;
+      const day = state.theme === 'day';
+      ctx.fillStyle = day ? '#e8edf3' : '#0c0f14';
+      ctx.fillRect(0, 0, out.width, out.height);
+      ctx.drawImage(src, 0, 0);
+      const dpr = out.width / Math.max(1, src.clientWidth || out.width);
+      const pad = 14 * dpr;
+      const fontStack = '"Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+      ctx.textBaseline = 'middle';
+      if (title) {
+        ctx.font = `700 ${13 * dpr}px ${fontStack}`;
+        const tw = ctx.measureText(title).width;
+        const th = 28 * dpr;
+        ctx.fillStyle = day ? 'rgba(255,255,255,0.9)' : 'rgba(12,15,20,0.8)';
+        roundRectPath(ctx, pad, pad, tw + 22 * dpr, th, 9 * dpr);
+        ctx.fill();
+        ctx.fillStyle = day ? '#16202e' : '#eef2f8';
+        ctx.fillText(title, pad + 11 * dpr, pad + th / 2 + 0.5 * dpr);
+      }
+      if (attribution) {
+        ctx.font = `500 ${11 * dpr}px ${fontStack}`;
+        const aw = ctx.measureText(attribution).width;
+        const ah = 24 * dpr;
+        const ax = pad;
+        const ay = out.height - pad - ah;
+        ctx.fillStyle = day ? 'rgba(255,255,255,0.88)' : 'rgba(12,15,20,0.8)';
+        roundRectPath(ctx, ax, ay, aw + 18 * dpr, ah, 7 * dpr);
+        ctx.fill();
+        ctx.fillStyle = day ? '#33415c' : '#c7d2e2';
+        ctx.fillText(attribution, ax + 9 * dpr, ay + ah / 2 + 0.5 * dpr);
+      }
+      return out.toDataURL('image/png');
+    } catch (err) {
+      console.warn('[map] 导出画面失败', err);
+      return null;
+    }
   }
 
   /* ---------------- 事件 ---------------- */
@@ -1126,8 +1509,10 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
       if (styleReady) {
         syncBundleLayers();
         pushStops();
+        pushReach();
         applyEmphasis();
         applySelection();
+        syncLabelDom();
       }
     },
 
@@ -1136,10 +1521,24 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
       this.setModels([]);
     },
 
+    /** 标注避让的可视区边距：面板 / 抽屉遮挡的区域里不放标签 */
+    setLabelInsets(insets) {
+      state.labelInsets = {
+        left: Math.max(0, insets?.left ?? 0),
+        top: Math.max(0, insets?.top ?? 0),
+        right: Math.max(0, insets?.right ?? 0),
+        bottom: Math.max(0, insets?.bottom ?? 0),
+      };
+      if (styleReady) scheduleLabelLayout();
+    },
+
     /** 设置候选线路（下一层可选项）：只是加粗一点，其它线路照常显示 */
     setCandidates(keys) {
       state.candidates = new Set(keys || []);
-      if (styleReady) applyEmphasis();
+      if (styleReady) {
+        applyEmphasis();
+        syncLabelDom();
+      }
     },
 
     /** 设置多级选择：lineKeys / stopKeys 可以是多个（叠加显示） */
@@ -1148,7 +1547,10 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
         lineKeys: new Set(sel?.lineKeys || []),
         stopKeys: new Set(sel?.stopKeys || []),
       };
-      if (styleReady) applySelection();
+      if (styleReady) {
+        applySelection();
+        syncLabelDom();
+      }
     },
 
     /** 只改半径圆的大小（拖动滑块时实时预览，不清空已加载的线路） */
@@ -1162,7 +1564,26 @@ export function createMapView(container: HTMLElement, handlers: MapViewHandlers 
       state.pickMode = !!on;
       clearHover();
       map.getCanvas().style.cursor = on ? 'crosshair' : '';
+      labelLayer.classList.toggle('is-picking', state.pickMode);
     },
+
+    setLineLabels(visible) {
+      const next = !!visible;
+      if (state.lineLabels === next) return;
+      state.lineLabels = next;
+      syncLabelDom();
+    },
+    isLineLabels: () => state.lineLabels,
+
+    setReach(items) {
+      state.reach = (items || []).filter(
+        (it): it is { key: string; steps: number } =>
+          !!it && typeof it.key === 'string' && Number.isFinite(it.steps),
+      );
+      if (styleReady) pushReach();
+    },
+
+    exportImage,
 
     fit,
     fitPoints,

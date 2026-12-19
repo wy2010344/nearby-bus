@@ -80,6 +80,23 @@
         <input id="rng-radius" class="radius-range" type="range" min="0" max="1000" step="1" aria-label="范围半径" />
         <div class="radius-scale"><span>100 m</span><span>2 km</span></div>
       </div>
+      <div class="tools-row">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+          <input id="inp-search" class="search-input" type="text" placeholder="搜索线路号 / 站名" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" role="searchbox" aria-label="搜索线路号或站名" />
+          <button id="btn-search-clear" class="search-clear" type="button" title="清空搜索" aria-label="清空搜索" hidden>×</button>
+        </div>
+        <button id="btn-labels" class="btn btn-icon" type="button" aria-pressed="true" title="隐藏线路号标注" aria-label="隐藏线路号标注">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="4"/><path d="M8 12h8"/><path d="M15.5 9.5 18 12l-2.5 2.5"/></svg>
+        </button>
+        <button id="btn-trip" class="btn btn-icon" type="button" title="换乘查询（A → B）" aria-label="换乘查询" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M8.4 6H14a3.5 3.5 0 0 1 0 7h-4a3.5 3.5 0 0 0 0 7h5.4"/></svg>
+        </button>
+        <button id="btn-share" class="btn btn-icon" type="button" title="分享视角 / 导出图片" aria-label="分享当前视角" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/></svg>
+        </button>
+      </div>
+      <div id="search-results" class="search-results" role="listbox" aria-label="搜索结果" hidden></div>
       <div class="coord" id="coord-line"></div>
     </section>
 
@@ -137,6 +154,59 @@
         <span class="dlg-spacer"></span>
         <button id="btn-settings-cancel" class="btn" type="button">取消</button>
         <button id="btn-amap-save" class="btn btn-accent" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-share" class="dlg" aria-labelledby="dlg-share-title">
+    <div class="dlg-card">
+      <div class="dlg-head">
+        <h2 id="dlg-share-title">分享当前视角</h2>
+        <button id="btn-share-close" class="btn btn-icon dlg-close" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="dlg-body">
+        <p class="dlg-desc">链接里带着当前的中心点、半径、选择层级、主题和底图开关；对方打开就能还原同一片区域与线路。数据本身仍需对方联网或已缓存。</p>
+        <label class="field-label" for="inp-share-url">视角链接</label>
+        <div class="key-field">
+          <input id="inp-share-url" type="text" readonly aria-label="当前视角链接" />
+          <button id="btn-share-copy" class="btn key-eye" type="button">复制</button>
+        </div>
+        <div class="dlg-sep" role="separator"></div>
+        <p class="dlg-desc">也可以把当前地图画面导出为 PNG（含底图、线网、线路号与数据署名）。</p>
+        <button id="btn-share-png" class="btn dlg-png-btn" type="button">导出当前画面 PNG</button>
+      </div>
+      <div class="dlg-foot">
+        <span class="dlg-spacer"></span>
+        <button id="btn-share-done" class="btn btn-accent" type="button">完成</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-trip" class="dlg dlg-wide" aria-labelledby="dlg-trip-title">
+    <form id="trip-form" class="dlg-card" novalidate>
+      <div class="dlg-head">
+        <h2 id="dlg-trip-title">换乘查询 · A → B</h2>
+        <button id="btn-trip-close" class="btn btn-icon dlg-close" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="dlg-body">
+        <p class="dlg-desc">从当前已加载范围里的站点中选起点和终点，本地计算直达线路与一次同站换乘方案（不额外联网，也不会改动地图上的选择）。</p>
+        <label class="field-label" for="inp-trip-from">起点站</label>
+        <input id="inp-trip-from" class="trip-input" type="text" list="trip-stop-list" placeholder="站名，例如 得胜桥" autocomplete="off" spellcheck="false" />
+        <label class="field-label" for="inp-trip-to">终点站</label>
+        <input id="inp-trip-to" class="trip-input" type="text" list="trip-stop-list" placeholder="站名" autocomplete="off" spellcheck="false" />
+        <datalist id="trip-stop-list"></datalist>
+        <div class="trip-actions">
+          <button id="btn-trip-run" class="btn btn-accent" type="submit">查询方案</button>
+        </div>
+        <div id="trip-results" class="trip-results" role="status" aria-live="polite"></div>
+      </div>
+      <div class="dlg-foot">
+        <span class="dlg-spacer"></span>
+        <button id="btn-trip-done" class="btn" type="button">关闭</button>
       </div>
     </form>
   </dialog>

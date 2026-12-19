@@ -25,6 +25,10 @@ import { assignOffsets, MAX_OFFSET_RADIUS } from '../src/offsets.ts';
 import { clampRadius, sliderToRadius, radiusToSlider, formatRadius, SLIDER_STEPS } from '../src/radius.ts';
 import { bundleModel, metersPerPixel, BUNDLE_DEFAULTS } from '../src/bundling.ts';
 import { areaKey, nextCandidates, placeSelection, deriveAnchors } from '../src/selection.ts';
+import { searchAll, lineMatchScore, stopMatchScore, findStopByName, findStopsByName } from '../src/search.ts';
+import { buildReachGraph, computeReach, reachableStops } from '../src/reach.ts';
+import { planTrip, planTripMany, forwardGap, bestForwardLeg } from '../src/trip.ts';
+import { encodeView, decodeView } from '../src/share.ts';
 import {
   isDayTime,
   resolveTheme,
@@ -711,6 +715,120 @@ check(JSON.stringify(anchors) === snapshot && deriveAnchors(origin, replacedStac
   check(allA.length === 3 && allA.map((s) => s.name).join(',') === '甲站,乙站,丙站', '线路全程站点由 busstops 一次带回并按站序排好');
   check(allA[2].inRadius === false && allA[2].drawn === true, '范围外站点被标为半径外且落在已绘轨迹上');
   check(mA.hasFullStopData === true, '一次查询就带全全程站点（无需二次请求）');
+}
+
+
+// 本地搜索：线路号 / 站名匹配与排序
+{
+  console.log('本地搜索');
+  const fakeLines = [
+    { key: '13路', ref: '13路', badge: '13路', title: '13路', names: [] },
+    { key: 'K1路', ref: 'K1路', badge: 'K1路', title: 'K1路', names: [] },
+    { key: '130路', ref: '130路', badge: '130路', title: '130路', names: [] },
+  ];
+  const fakeStops = [
+    { key: 'n1', name: '得胜桥（青年路）', dist: 120, inRadius: true },
+    { key: 'n2', name: '得胜桥（青年路）', dist: 300, inRadius: true },
+    { key: 'n3', name: '得胜桥', dist: 260, inRadius: true },
+    { key: 'n4', name: '未命名站点', dist: 10, inRadius: true },
+  ];
+  const hits13 = searchAll(fakeLines, fakeStops, '13');
+  check(hits13[0]?.key === '13路', '搜索 13：完全匹配的 13路 排在 130路 前面');
+  check(searchAll(fakeLines, fakeStops, '13路')[0]?.key === '13路', '搜索带“路”的线路号也能命中');
+  check(searchAll(fakeLines, fakeStops, 'k1')[0]?.key === 'K1路', '搜索忽略大小写');
+  const stopHits = searchAll(fakeLines, fakeStops, '得胜桥');
+  check(stopHits.filter((h) => h.type === 'stop').length === 2, '同名站只保留一条搜索结果');
+  check(stopHits[0]?.key === 'n3', '站名完全匹配排在包含匹配之前');
+  check(searchAll(fakeLines, fakeStops, '得胜')[0]?.key === 'n1', '同名站保留距离更近的那个');
+  check(searchAll(fakeLines, fakeStops, '   ').length === 0, '空查询不返回结果');
+  check(searchAll(fakeLines, fakeStops, '不存在的站线').length === 0, '无匹配返回空数组');
+  check(lineMatchScore(fakeLines[0], '一路') === -1 && stopMatchScore(fakeStops[0], '桥') === 2.2, '匹配得分符合预期');
+  check(findStopByName(fakeStops, ' 得胜桥 ')?.key === 'n3', '按站名精确查找（忽略空白）');
+  check(findStopByName(fakeStops, '得胜') === null, '按站名查找要求完整一致');
+  check(findStopsByName(fakeStops, ' 得胜桥（青年路） ').map((s) => s.key).join(',') === 'n1,n2', '同名站取出全部站台（近的在前）');
+  check(findStopsByName(fakeStops, '不存在').length === 0, '无同名站返回空数组');
+}
+
+// 站数可达与 A→B 换乘（纯函数）
+{
+  console.log('可达与换乘');
+  const mkLine = (key, seqs) => ({
+    key,
+    dirs: seqs.map((seq) => ({ dir: seq.join('→'), allStops: seq.map((k) => ({ key: k })) })),
+  });
+  const lines = [
+    mkLine('1路', [['A', 'B', 'C'], ['C', 'B', 'A']]),
+    mkLine('2路', [['B', 'D', 'E'], ['E', 'D', 'B']]),
+    mkLine('3路', [['A', 'F', 'E']]),
+    mkLine('4路', [['D', 'G']]),
+  ];
+  const adj = buildReachGraph(lines);
+  check(adj.get('A')?.has('B') && adj.get('B')?.has('C'), '可达图保留线路前进方向的相邻站');
+  const r2 = computeReach(lines, 'A', 2);
+  check(r2.get('A') === 0 && r2.get('B') === 1 && r2.get('F') === 1, '1 站可达：B、F');
+  check(r2.get('C') === 2 && r2.get('D') === 2 && r2.get('E') === 2, '2 站可达：C、D、E（含换乘延伸）');
+  check(!r2.has('G'), '3 站才到的 G 不出现在 2 站结果里');
+  const r3 = computeReach(lines, 'A', 3, adj);
+  check(r3.get('G') === 3, '复用可达图算 3 站可达');
+  check(!reachableStops(lines, 'A', 2).some((x) => x.key === 'A'), '可达列表不把起点自己算进去');
+  check(computeReach(lines, '不存在', 3).size === 0, '起点不在任一线路里时没有可达站');
+
+  check(forwardGap(['A', 'B', 'C'], 'A', 'C') === 2 && forwardGap(['A', 'B', 'C'], 'C', 'A') === -1, 'forwardGap 只看前进方向');
+  check(forwardGap(['A', 'B', 'A', 'C'], 'A', 'C') === 1, 'forwardGap 处理环形重复站（取最近一次经过）');
+  check(bestForwardLeg(lines[0], 'A', 'C')?.stops === 2, 'bestForwardLeg 取最短前进乘车段');
+
+  const direct = planTrip(lines, 'A', 'C');
+  check(direct.direct.length === 1 && direct.direct[0].lineKey === '1路' && direct.direct[0].stops === 2, 'A→C 直达：1路 2 站');
+  const tripAE = planTrip(lines, 'A', 'E');
+  check(tripAE.direct.some((d) => d.lineKey === '3路' && d.stops === 2), 'A→E 直达：3路 2 站');
+  const tr = tripAE.transfers.find((t) => t.first.lineKey === '1路' && t.second.lineKey === '2路');
+  check(!!tr && tr.transferKey === 'B' && tr.totalStops === 3 && tr.first.stops === 1 && tr.second.stops === 2, 'A→E 一次换乘：1路到 B 换 2路，共 3 站');
+  const tripEA = planTrip(lines, 'E', 'A');
+  check(tripEA.direct.length === 0, 'E→A 没有直达（3路只画了 A→E 方向）');
+  check(tripEA.transfers[0]?.first.lineKey === '2路' && tripEA.transfers[0]?.second.lineKey === '1路' && tripEA.transfers[0]?.transferKey === 'B', '换乘查询遵守行驶方向：2路到 B 换 1路');
+  check(planTrip(lines, 'A', 'A').direct.length === 0 && planTrip(lines, 'A', 'A').transfers.length === 0, '起终点相同返回空方案');
+  check(planTrip(lines, 'A', 'E', { maxTransfers: 0 }).transfers.length === 0, 'maxTransfers=0 不返回换乘方案');
+
+  // 同名站点多个站台：合并所有起终站组合
+  const plat = [
+    mkLine('1路', [['A1', 'C']]),
+    mkLine('2路', [['C', 'B']]),
+    mkLine('3路', [['A2', 'B', 'C']]),
+  ];
+  const many = planTripMany(plat, ['A1', 'A2'], ['B']);
+  check(many.direct.some((d) => d.lineKey === '3路' && d.stops === 1), '同名多站台：从另一个站台 A2 直达 B');
+  check(many.transfers.some((t) => t.first.lineKey === '1路' && t.second.lineKey === '2路' && t.transferKey === 'C' && t.totalStops === 2), '同名多站台：合并另一站台的换乘方案');
+  check(many.fromKey === 'A2' && many.toKey === 'B', '多站台合并时记录最优组合的起终站');
+  check(planTripMany(plat, [], ['B']).direct.length === 0 && planTripMany(plat, ['A1'], ['A1']).direct.length === 0, '多站台：空候选 / 同站不返回方案');
+}
+
+// 分享视角：URL hash 编解码
+{
+  console.log('分享视角');
+  const view = {
+    lat: 25.0365,
+    lon: 102.713,
+    radius: 500,
+    stack: [
+      { kind: 'line', key: '13路' },
+      { kind: 'stop', key: 'n123', lat: 25.03, lon: 102.71 },
+    ],
+    theme: 'day',
+    basemap: false,
+    labels: false,
+  };
+  const hash = encodeView(view);
+  const back = decodeView('#' + hash);
+  check(!!back && Math.abs(back.lat - view.lat) < 1e-5 && Math.abs(back.lon - view.lon) < 1e-5 && back.radius === 500, '中心点与半径往返一致');
+  check(back?.stack.length === 2 && back.stack[0].kind === 'line' && back.stack[0].key === '13路', '线路选择条目往返一致（含中文）');
+  check(back?.stack[1].kind === 'stop' && back.stack[1].key === 'n123' && Math.abs(back.stack[1].lat - 25.03) < 1e-5, '站点选择条目带坐标往返一致');
+  check(back?.theme === 'day' && back.basemap === false && back.labels === false, '主题 / 底图 / 线路号显示设置往返一致');
+  check(decodeView(hash)?.stack.length === 2, '不带 # 的 hash 也能解析');
+  check(decodeView('') === null && decodeView('#v=2&o=1,2,3') === null && decodeView('#v=1&o=abc,2,3') === null, '缺失或非法参数返回 null');
+  check(decodeView('#v=1&o=25.0,102.0,99999')?.radius === 2000, '超出范围的半径夹到合法上限');
+  check(decodeView('#v=1&o=25.0,102.0,500&s=garbage;l,13%E8%B7%AF')?.stack.length === 1, '跳过未知的选择类型');
+  const plain = decodeView(encodeView({ lat: 1, lon: 2, radius: 500, stack: [] }));
+  check(!!plain && plain.stack.length === 0 && plain.theme === undefined && plain.basemap === undefined, '未设置的选项解码后保持未指定');
 }
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
