@@ -40,6 +40,10 @@ export default defineConfig({
         ],
       },
       workbox: {
+        // 注册由 src/pwa.ts 自己完成（injectRegister: false），这里显式声明：
+        // 首次安装完成即接管当前页面（不必等下一次刷新），新版本就绪后立即激活
+        skipWaiting: true,
+        clientsClaim: true,
         globPatterns: ['**/*.{js,css,html,png,svg}'],
         maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
         navigateFallback: 'index.html',
