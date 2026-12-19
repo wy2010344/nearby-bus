@@ -146,6 +146,77 @@ export async function citySet(cityId: string, value: CityCacheValue): Promise<bo
   }
 }
 
+/** 设置里展示的一条城市离线包信息（占用是估算值，取结构化克隆后的 JSON 大小） */
+export interface CityCacheInfo {
+  cityId: string;
+  savedAt: number;
+  bytes: number;
+  summary: RawSummary | null;
+}
+
+/** 列出本机已下载的城市离线包，按下载时间从新到旧；读取失败时返回空列表 */
+export async function listCityCaches(): Promise<CityCacheInfo[]> {
+  try {
+    const db = await openDb();
+    try {
+      return await new Promise<CityCacheInfo[]>((resolve, reject) => {
+        const out: CityCacheInfo[] = [];
+        const req = db.transaction(STORE_CITY, 'readonly').objectStore(STORE_CITY).openCursor();
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (cur) {
+            const key = String(cur.key);
+            if (key.startsWith('city:')) {
+              const rec = cur.value as CityCacheEntry | undefined;
+              if (rec && typeof rec.t === 'number') {
+                let bytes = 0;
+                try {
+                  const json = JSON.stringify(rec);
+                  bytes = typeof Blob === 'function' ? new Blob([json]).size : json.length * 2;
+                } catch {
+                  bytes = 0;
+                }
+                out.push({
+                  cityId: key.slice(5),
+                  savedAt: rec.t,
+                  bytes,
+                  summary: rec.res?.summary ?? null,
+                });
+              }
+            }
+            cur.continue();
+          } else {
+            out.sort((a, b) => b.savedAt - a.savedAt);
+            resolve(out);
+          }
+        };
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
+/** 只删除一个城市的离线包；不影响其它城市、按点查询缓存、高德 Key 与离线外壳 */
+export async function deleteCityCache(cityId: string): Promise<boolean> {
+  try {
+    const db = await openDb();
+    try {
+      const tx = db.transaction(STORE_CITY, 'readwrite');
+      tx.objectStore(STORE_CITY).delete(`city:${cityId}`);
+      await txDone(tx);
+      return true;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 清除本机缓存数据：IndexedDB（按点查询 / 城市数据）与本应用的运行时缓存（瓦片、同源资源）。
  * 不会动 Workbox 预缓存（离线外壳）、也不会清除高德 Key 与偏好设置。

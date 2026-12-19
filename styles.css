@@ -2066,6 +2066,82 @@ dialog.dlg[open] {
   opacity: 0.55;
 }
 
+/* 城市离线包列表 */
+.city-cache-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 184px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+.city-pack {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(var(--tint), 0.035);
+}
+
+.city-pack-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.city-pack-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.city-pack-meta {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.city-pack-actions {
+  display: flex;
+  flex: none;
+  gap: 5px;
+}
+
+.city-empty {
+  padding: 8px 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.city-download-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.city-select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.city-select:disabled {
+  opacity: 0.55;
+}
+
 /* ============ 搜索栏 + 工具按钮（线路号 / 换乘 / 分享） ============ */
 .tools-row {
   display: flex;

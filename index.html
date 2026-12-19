@@ -148,6 +148,19 @@
           </div>
           <p id="storage-usage" class="dlg-hint">正在读取本机缓存占用…</p>
         </div>
+        <div class="dlg-sep" role="separator"></div>
+        <div class="dlg-local">
+          <div class="dlg-local-head">
+            <span class="field-label">城市离线包</span>
+            <button id="btn-city-list-refresh" class="btn dlg-btn-sm" type="button">刷新列表</button>
+          </div>
+          <div id="city-cache-list" class="city-cache-list" role="list"></div>
+          <div class="city-download-row">
+            <select id="sel-city-download" class="city-select" aria-label="选择要预下载的城市"></select>
+            <button id="btn-city-download" class="btn dlg-btn-sm" type="button">预下载</button>
+          </div>
+          <p id="city-cache-hint" class="dlg-hint">下载后可在该城市离线查看；更新会重新下载，删除只移除这一座城市，不影响其它城市、高德 Key 和离线外壳。</p>
+        </div>
       </div>
       <div class="dlg-foot">
         <button id="btn-amap-clear" class="btn dlg-danger" type="button">清除</button>

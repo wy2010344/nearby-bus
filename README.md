@@ -53,6 +53,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
   - 已下载的城市数据本来就在 IndexedDB 里，离线时切换半径 / 选点仍可本地筛选；只有首次下载或手动「更新数据」需要联网。Overpass 是 POST 请求，不经过 Service Worker 缓存。
   - **离线态**：断网时若当前位置没有本机缓存，不空等 Overpass / 高德超时，直接提示当前离线并引导看示例；查询中途断网会取消并提示，恢复联网后自动重查当前范围。
   - **存储管理**：首次写入成功后申请 `navigator.storage.persist()` 降低被系统回收的概率；设置弹窗里能看到本机缓存占用（`storage.estimate()`），并可两步确认「清除缓存」（清掉 IndexedDB 公交数据与本机瓦片缓存，保留离线外壳、高德 Key 与当前画面，刷新后回到内置示例）。
+  - **按城市管理离线包**：设置弹窗「城市离线包」区列出已下载城市、占用（估算）、线路数与下载时间；可为未缓存城市**预下载**，对已缓存城市**更新**（重新下载）或**删除**（两步确认，只删这一座）。当前视角正好在该城市时，下载完立即换成新数据；离线时点更新会直接提示且不发请求。
   - 发版更新：由 Workbox 自动生成 precache manifest 与缓存版本；`registerType: 'autoUpdate'`，新版本激活后自动清理旧缓存并刷新页面，无需手动维护 `VERSION`。
 
 > 注意：首次访问时 Service Worker 在页面加载后才接管，所以「第一次打开就立刻断网刷新」尚无缓存；再联网刷新一次即可完全离线。手机真机定位需要 HTTPS，桌面 `localhost` 可直接用。
@@ -123,6 +124,7 @@ npm test                       # 纯逻辑测试（Node 直接跑 src/*.ts，需
 | 按点查询 OSM 无线路（或 Overpass 超时/失败），已配置高德 key | 回退高德：周边公交站 + 线路几何/全程站序，拼成同构 RawData 后走同一套模型；结果同样写入按点缓存（标记 `source: 'amap'`），刷新时仍标注为高德并保留全程站点 |
 
 - **城市范围**见 `src/cities.ts`：是主要城区的 bbox，不是行政区全境（远郊与跨城线路不在其中）。
+- **城市离线包管理**（`cache.ts` 的 `listCityCaches` / `deleteCityCache`）：设置弹窗列出 `cities` store 里的所有城市记录及估算占用，未缓存的城市可主动预下载；已缓存的可单独更新 / 删除（两步确认）。全局「清除缓存」会连城市包一起清掉并同步刷新列表。
 - **城市范围外**：保留按点查询 + 6 小时 IndexedDB 缓存（`overpass` store，键为 `q:纬度,经度,半径`；高德回退结果共用同一键，记录里带 `source: 'amap'`）。
 - **高德子缓存**（同一 IndexedDB store，独立键）：周边公交站 `amap:around:...`（6 小时）、线路几何 + 全程站序 `amap:line-all:城市:线路名`（7 天）。命中时不会重复调用高德接口，也不消耗当日配额。
 - **紧凑存储**（`compactRaw`）：入库前只留绘制与列表需要的字段——站点只留坐标和名称，线路关系只留 `type/route/ref/name/from/to`，成员几何按 1e-5 度（约 1 m）取整并压成扁平整数的 `[lon,lat,lon,lat,…]` 数组；`buildModel` 同时兼容原始格式。实测体积约为原始 Overpass JSON 的 **41%**（昆明示例 662 KB → 272 KB）。
@@ -168,7 +170,7 @@ src/
   overpass.ts           Overpass 查询构造（含沿途站点扩展查询与降级）、镜像重试、按点查询与全市查询
   amap.ts               高德地图回退：GCJ-02↔WGS-84 纠偏、周边公交站 POI、线路几何/全程站序解析、线路名匹配、同构 RawData 组装、限流退避
   cities.ts             6 个城市的城区 bbox 与查找
-  cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）；申请持久化存储、清除本机缓存
+  cache.ts              IndexedDB：按点缓存（6h TTL）与城市数据（长期保存）；列出 / 单删城市离线包、申请持久化存储、清除本机缓存
 scripts/
   fetch-snapshot.mjs    预取某个中心点 + 半径的快照 → scripts/fixtures/demo-raw.json / public/data/demo-data.js
   test-model.mjs        纯逻辑测试（node scripts/test-model.mjs 或 npm test）

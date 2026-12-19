@@ -6,7 +6,7 @@
  */
 import { queryOverpass, queryCityOverpass } from './overpass.ts';
 import { amapCovers, amapKey, hasAmapKey, queryAmapRaw, setAmapKey } from './amap.ts';
-import { findCity } from './cities.ts';
+import { CITIES, cityById, findCity } from './cities.ts';
 import { buildModel, buildConflictGraph, compactRaw, summarizeRaw } from './transit.ts';
 import { placeSelection, deriveAnchors, areaKey } from './selection.ts';
 import type { SelectionLookup } from './selection.ts';
@@ -26,8 +26,16 @@ import {
   R_DEFAULT,
   SLIDER_STEPS,
 } from './radius.ts';
-import { cacheGet, cacheSet, cityGet, citySet, clearLocalCaches } from './cache.ts';
-import type { CityCacheEntry, CityCacheValue, PointCacheEntry } from './cache.ts';
+import {
+  cacheGet,
+  cacheSet,
+  cityGet,
+  citySet,
+  clearLocalCaches,
+  deleteCityCache,
+  listCityCaches,
+} from './cache.ts';
+import type { CityCacheEntry, CityCacheInfo, CityCacheValue, PointCacheEntry } from './cache.ts';
 import { createMapView, BASEMAP_ICONS } from './mapview.ts';
 import type { HoverHit, MapViewAPI } from './mapview.ts';
 import { createThemeController } from './theme.ts';
@@ -187,6 +195,10 @@ const els = {
   btnSettingsCancel: byId<HTMLButtonElement>('btn-settings-cancel'),
   btnCacheClear: byId<HTMLButtonElement>('btn-cache-clear'),
   storageUsage: byId<HTMLElement>('storage-usage'),
+  btnCityListRefresh: byId<HTMLButtonElement>('btn-city-list-refresh'),
+  cityCacheList: byId<HTMLElement>('city-cache-list'),
+  selCityDownload: byId<HTMLSelectElement>('sel-city-download'),
+  btnCityDownload: byId<HTMLButtonElement>('btn-city-download'),
   inpSearch: byId<HTMLInputElement>('inp-search'),
   btnSearchClear: byId<HTMLButtonElement>('btn-search-clear'),
   searchResults: byId<HTMLElement>('search-results'),
@@ -2395,6 +2407,198 @@ async function refreshStorageUsage(): Promise<void> {
   }
 }
 
+/* ---------------- 城市离线包管理 ---------------- */
+
+let cityPacks: CityCacheInfo[] = [];
+let cityBusy = false;
+let cityActionSeq = 0;
+let armedDeleteCity = '';
+let deleteArmTimer = 0;
+
+function cityPackLabel(id: string): string {
+  return cityById(id)?.label ?? id;
+}
+
+function formatSavedAt(ts: number): string {
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderCityPacks(): void {
+  if (!cityPacks.length) {
+    els.cityCacheList.replaceChildren(
+      h('div', { class: 'city-empty' }, '还没有下载城市离线包；下方选择城市即可提前下载，之后离线也能查看。'),
+    );
+  } else {
+    const rows: HTMLElement[] = [];
+    for (const pack of cityPacks) {
+      const saved = formatSavedAt(pack.savedAt);
+      const lineCount = pack.summary?.lineCount;
+      const meta = [
+        formatBytes(pack.bytes),
+        typeof lineCount === 'number' ? `${lineCount} 条线路` : null,
+        saved ? `${saved} 下载` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      rows.push(
+        h(
+          'div',
+          { class: 'city-pack', role: 'listitem' },
+          h(
+            'div',
+            { class: 'city-pack-main' },
+            h('strong', { class: 'city-pack-name' }, cityPackLabel(pack.cityId)),
+            h('span', { class: 'city-pack-meta' }, meta),
+          ),
+          h(
+            'div',
+            { class: 'city-pack-actions' },
+            h(
+              'button',
+              {
+                class: 'btn dlg-btn-sm',
+                type: 'button',
+                disabled: cityBusy,
+                dataset: { cityAction: 'update', cityId: pack.cityId },
+              },
+              '更新',
+            ),
+            h(
+              'button',
+              {
+                class: `btn dlg-btn-sm dlg-danger${armedDeleteCity === pack.cityId ? ' is-armed' : ''}`,
+                type: 'button',
+                disabled: cityBusy,
+                dataset: { cityAction: 'delete', cityId: pack.cityId },
+              },
+              armedDeleteCity === pack.cityId ? '再点确认' : '删除',
+            ),
+          ),
+        ),
+      );
+    }
+    els.cityCacheList.replaceChildren(...rows);
+  }
+  const cached = new Set(cityPacks.map((p) => p.cityId));
+  const choices = CITIES.filter((c) => !cached.has(c.id));
+  els.selCityDownload.replaceChildren(
+    ...(choices.length
+      ? choices.map((c) => h('option', { value: c.id }, c.label))
+      : [h('option', { value: '' }, '已全部缓存')]),
+  );
+  els.selCityDownload.disabled = cityBusy || choices.length === 0;
+  els.btnCityDownload.disabled = cityBusy || choices.length === 0;
+  els.btnCityDownload.textContent = cityBusy ? '处理中…' : choices.length ? '预下载' : '已全部缓存';
+  els.btnCityListRefresh.disabled = cityBusy;
+}
+
+function resetDeleteArm(): void {
+  if (!armedDeleteCity) return;
+  armedDeleteCity = '';
+  window.clearTimeout(deleteArmTimer);
+  if (els.dlgSettings.open) renderCityPacks();
+}
+
+async function refreshCityPacks(): Promise<void> {
+  cityPacks = await listCityCaches();
+  renderCityPacks();
+}
+
+async function downloadCityPack(cityId: string): Promise<void> {
+  const city = cityById(cityId);
+  if (!city || cityBusy) return;
+  if (isOffline()) {
+    toast('当前处于离线状态，联网后再下载城市离线包', 'error', 4000);
+    return;
+  }
+  cityBusy = true;
+  const seq = ++cityActionSeq;
+  resetDeleteArm();
+  renderCityPacks();
+  try {
+    const res = await queryCityOverpass({
+      city,
+      onProgress: (p) => {
+        if (seq !== cityActionSeq) return;
+        els.cityCacheList
+          .querySelector('.city-empty')
+          ?.replaceChildren(document.createTextNode(`正在下载 ${city.label}… ${p.mirror ?? ''}`));
+      },
+    });
+    const data = compactRaw(res.data);
+    const value: CityCacheValue = {
+      res: {
+        data,
+        summary: summarizeRaw(data),
+        mirror: res.mirror,
+        elapsedMs: res.elapsedMs,
+        osmTimestamp: res.data?.osm3s?.timestamp_osm_base ?? null,
+      },
+    };
+    const stored = await citySet(city.id, value);
+    if (!stored) {
+      toast('浏览器存储写入失败：本次下载没有保存下来', 'error', 5000);
+      return;
+    }
+    // 当前视角正好在这座城市：把刚下载的数据换成当前区域，地图立刻用上新版本
+    const currentCity = findCity(state.origin.lat, state.origin.lon);
+    if (currentCity?.id === city.id) {
+      const rec = await cityGet(city.id);
+      if (rec) {
+        seedCityRecord(state.origin, state.radius, city, rec);
+        reconcile({ animate: false });
+      }
+    }
+    await refreshCityPacks();
+    void refreshStorageUsage();
+    toast(`已下载 ${city.label} 离线包：${value.res.summary?.lineCount ?? 0} 条线路`, 'info', 4200);
+  } catch (err) {
+    if (seq === cityActionSeq) {
+      toast(
+        `下载 ${city.label} 失败：${(err instanceof Error ? err.message : String(err)) || '未知错误'}`,
+        'error',
+        5200,
+      );
+    }
+  } finally {
+    if (seq === cityActionSeq) {
+      cityBusy = false;
+      renderCityPacks();
+    }
+  }
+}
+
+async function deleteCityPack(cityId: string): Promise<void> {
+  if (cityBusy) return;
+  if (armedDeleteCity !== cityId) {
+    resetDeleteArm();
+    armedDeleteCity = cityId;
+    renderCityPacks();
+    toast(`再点一次「确认」删除 ${cityPackLabel(cityId)} 的离线包`, 'info', 4000);
+    deleteArmTimer = window.setTimeout(resetDeleteArm, 4000);
+    return;
+  }
+  resetDeleteArm();
+  cityBusy = true;
+  const seq = ++cityActionSeq;
+  renderCityPacks();
+  const ok = await deleteCityCache(cityId);
+  if (seq === cityActionSeq) {
+    cityBusy = false;
+    if (ok) {
+      await refreshCityPacks();
+      void refreshStorageUsage();
+      toast(`已删除 ${cityPackLabel(cityId)} 的离线包`, 'info', 3600);
+    } else {
+      toast('删除失败：请关闭其它标签页后重试', 'error', 5000);
+      renderCityPacks();
+    }
+  }
+}
+
 let clearArmed = false;
 let clearArmedTimer = 0;
 
@@ -2415,6 +2619,7 @@ function openSettings(): void {
   resetClearArmed();
   els.storageUsage.textContent = '正在读取本机缓存占用…';
   void refreshStorageUsage();
+  void refreshCityPacks();
   els.dlgSettings.showModal();
   requestAnimationFrame(() => {
     els.inpAmapKey.focus();
@@ -2424,6 +2629,7 @@ function openSettings(): void {
 
 function closeSettings(): void {
   resetClearArmed();
+  resetDeleteArm();
   if (els.dlgSettings.open) els.dlgSettings.close();
 }
 
@@ -2971,6 +3177,17 @@ function bindEvents(): void {
       4600,
     );
     void refreshStorageUsage();
+    void refreshCityPacks();
+  });
+
+  els.btnCityListRefresh.addEventListener('click', () => void refreshCityPacks());
+  els.btnCityDownload.addEventListener('click', () => void downloadCityPack(els.selCityDownload.value));
+  els.cityCacheList.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-city-action]');
+    const cityId = btn?.dataset.cityId;
+    if (!btn || !cityId || btn.disabled) return;
+    if (btn.dataset.cityAction === 'delete') void deleteCityPack(cityId);
+    else if (btn.dataset.cityAction === 'update') void downloadCityPack(cityId);
   });
 
   // 点弹窗外的遮罩关闭
