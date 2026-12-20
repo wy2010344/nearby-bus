@@ -176,7 +176,8 @@ function clampPadding(pad: Padding): Padding {
     left *= k;
     right *= k;
   }
-  const maxV = h * 0.62;
+  // 窄屏底部抽屉会盖住大半个视口，取景时允许更大的下边距把圆放进可见地图里
+  const maxV = h * (w > 860 ? 0.62 : 0.78);
   if (top + bottom > maxV) {
     const k = maxV / (top + bottom);
     top *= k;

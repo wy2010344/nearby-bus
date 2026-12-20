@@ -1509,19 +1509,26 @@ a:focus-visible {
 
 /* ============ 窄屏：底部抽屉 ============ */
 @media (max-width: 860px) {
+  /* 手机端：整块抽屉自己滚动，列表不再被固定头尾挤成一条缝 */
   #panel {
     left: max(8px, env(safe-area-inset-left, 0px));
     right: max(8px, env(safe-area-inset-right, 0px));
     top: auto;
     bottom: calc(8px + env(safe-area-inset-bottom, 0px));
     width: auto;
-    max-height: 56vh;
+    max-height: 68vh;
     border-radius: 20px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(var(--tint), 0.16) transparent;
   }
 
   @supports (height: 1dvh) {
     #panel {
-      max-height: 56dvh;
+      max-height: 68dvh;
     }
   }
 
@@ -1531,13 +1538,17 @@ a:focus-visible {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    position: relative;
+    position: sticky;
+    top: 0;
+    z-index: 4;
     flex: none;
     width: 100%;
     height: 34px;
     padding: 9px 14px 0;
     border: 0;
-    background: transparent;
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
     color: var(--muted);
     font-size: 11.5px;
     line-height: 1;
@@ -1573,6 +1584,7 @@ a:focus-visible {
     right: max(12px, env(safe-area-inset-right, 0px));
     bottom: calc(10px + env(safe-area-inset-bottom, 0px));
     border-radius: 18px;
+    overflow: hidden;
   }
 
   #panel.is-collapsed > :not(.sheet-toggle) {
@@ -1620,9 +1632,14 @@ a:focus-visible {
     color: var(--accent-text);
   }
 
+  /* 手机上标题只留一行，把垂直空间让给线路 / 站点列表 */
   .head {
-    padding: 12px 12px 8px 16px;
+    padding: 8px 12px 6px 16px;
     gap: 8px;
+  }
+
+  .brand-text p {
+    display: none;
   }
 
   .brand-mark {
@@ -1663,8 +1680,8 @@ a:focus-visible {
   }
 
   .controls {
-    padding: 0 12px 10px;
-    gap: 8px;
+    padding: 0 12px 8px;
+    gap: 6px;
   }
 
   /* 16px 以下 iOS Safari 聚焦时会自动放大页面，数字输入用 16px 避免跳动 */
@@ -1678,6 +1695,11 @@ a:focus-visible {
 
   .radius-range {
     height: 30px;
+  }
+
+  /* 半径数值已经直接显示，手机上不再重复 100m / 2km 刻度 */
+  .radius-scale {
+    display: none;
   }
 
   .radius-range::-webkit-slider-thumb {
@@ -1700,7 +1722,7 @@ a:focus-visible {
   }
 
   .stats {
-    padding: 0 12px 10px;
+    padding: 0 12px 8px;
   }
 
   .stat {
@@ -1711,17 +1733,27 @@ a:focus-visible {
     font-size: 18px;
   }
 
+  /* 标签栏跟着抽屉滚动时吸在收起条下面，切换列表随时可达 */
   .tabs {
+    position: sticky;
+    top: 34px;
+    z-index: 3;
     padding: 0 12px;
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
   }
 
   .tabs button {
     min-height: 40px;
   }
 
+  /* 列表不再自己做内层滚动：整块抽屉滚动，手指从任何地方都能滑到列表 */
   .list {
-    padding: 8px 10px 10px;
-    -webkit-overflow-scrolling: touch;
+    flex: none;
+    min-height: 0;
+    overflow: visible;
+    padding: 8px 10px 12px;
   }
 
   .line-head,
@@ -1755,12 +1787,12 @@ a:focus-visible {
   }
 
   .maplibregl-ctrl-bottom-right {
-    bottom: calc(57vh + env(safe-area-inset-bottom, 0px));
+    bottom: calc(69vh + env(safe-area-inset-bottom, 0px));
   }
 
   @supports (height: 1dvh) {
     .maplibregl-ctrl-bottom-right {
-      bottom: calc(57dvh + env(safe-area-inset-bottom, 0px));
+      bottom: calc(69dvh + env(safe-area-inset-bottom, 0px));
     }
   }
 
